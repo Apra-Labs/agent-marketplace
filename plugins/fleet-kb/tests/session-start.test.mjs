@@ -434,6 +434,18 @@ describe('skill (version-neutral)', () => {
 // ---------------------------------------------------------------------------
 // Interim marketplace copy versus apra-fleet's built-in copy.
 // ---------------------------------------------------------------------------
+describe('entry guard', () => {
+  test('the hook runs when started through a symlink or junction to its folder', () => {
+    const link = path.join(tmp, 'linked-hooks');
+    fs.symlinkSync(path.dirname(HOOK), link, process.platform === 'win32' ? 'junction' : 'dir');
+    const r = spawnSync(process.execPath, [path.join(link, 'session-start.mjs')], {
+      input: JSON.stringify({ cwd: dirs.repo }), env: cleanEnv(), cwd: tmp, encoding: 'utf8', timeout: 20000, windowsHide: true,
+    });
+    assert.equal(r.status, 0);
+    assert.match(contextOf(r.stdout), /^KB scope for this session: /m);
+  });
+});
+
 describe('Antigravity CLI format (installed by apra-fleet as an agy SessionStart hook)', () => {
   const steps = (out) => JSON.parse(out).injectSteps;
   test('says the scope only, as an injectSteps system message, from the input cwd', () => {

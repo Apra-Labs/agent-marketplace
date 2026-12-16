@@ -430,5 +430,8 @@ function main() {
   process.exitCode = 0;
 }
 
+// Run as a script, also through a symlink or junction (Node resolves the main
+// module to its real path, argv[1] keeps the link), but not when imported.
+const realPath = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
 const samePath = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
-if (process.argv[1] && samePath(path.resolve(process.argv[1]), fileURLToPath(import.meta.url))) main();
+if (process.argv[1] && samePath(realPath(process.argv[1]), realPath(fileURLToPath(import.meta.url)))) main();
