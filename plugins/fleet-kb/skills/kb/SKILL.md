@@ -21,6 +21,16 @@ this guide says how to recognise it (an error code or reason, a field in a tool'
 that exists), never a version number. When a fleet error message ends with a `Remediation:`
 sentence, that sentence is written for the installed build: relay it as it is.
 
+## Two copies of this plugin
+
+This plugin is published in a plugin marketplace as `fleet-kb@apra` and is also installed by
+`apra-fleet install` as `fleet-kb@apra-fleet-local`. Claude Code loads only one plugin of a given
+name, so when both are installed the one installed first wins. This skill's folder is
+`${CLAUDE_SKILL_DIR}`. If that folder is not inside `~/.apra-fleet/claude-plugins/` and
+`~/.apra-fleet/claude-plugins/fleet-kb/` exists, apra-fleet's own copy is installed and this
+interim copy is shadowing it: tell the user once to run `claude plugin uninstall fleet-kb@apra`
+in their terminal. The session-start note says the same. Never run it yourself.
+
 ## Scope: which KB a call uses
 
 No kb_* tool takes a repository or path argument. Passing `repo`, `repo_path` or

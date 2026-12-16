@@ -1,6 +1,13 @@
 // Tests for hooks/session-start.mjs. Real git runs only in temporary folders;
 // no KB, no fleet server and no network are touched.
-import { test, describe, before, after } from 'node:test';
+//
+// The same file runs under node:test (the plugin marketplace's `npm test`) and
+// under vitest (apra-fleet imports it from a vitest file), so it picks the
+// runner it was loaded by.
+const runner = process.env.VITEST ? await import('vitest') : await import('node:test');
+const { test, describe } = runner;
+const before = runner.before ?? runner.beforeAll;
+const after = runner.after ?? runner.afterAll;
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,7 +17,8 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   normaliseRepositoryRemote, resolveScope, renderContext, buildOutput, runGit, findGit, hookMode,
-  PLUGIN_VERSION, RULES_VERSION, MAX_CHARS,
+  isBuiltinCopy, builtinInstalled, interimNotice, builtinPluginsDir,
+  PLUGIN_VERSION, RULES_VERSION, MAX_CHARS, INTERIM_NOTICE,
 } from '../hooks/session-start.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -21,6 +29,7 @@ const GIT = findGit();
 
 let tmp;
 let dataDir;
+let fakeHome;
 const dirs = {};
 
 function git(cwd, args) {
@@ -37,7 +46,7 @@ const realGit = (folder, args, opts) => runGit(GIT, folder, args, opts);
 
 // An environment with no inherited session state: the test itself may run inside Claude Code.
 function cleanEnv(extra = {}) {
-  const env = { ...process.env, APRA_FLEET_DATA_DIR: dataDir, ...extra };
+  const env = { ...process.env, APRA_FLEET_DATA_DIR: dataDir, HOME: fakeHome, USERPROFILE: fakeHome, ...extra };
   for (const k of ['CLAUDE_PROJECT_DIR', 'FLEET_KB_HOOK', 'APRA_FLEET_KB_RULES']) if (!(k in extra)) delete env[k];
   return env;
 }
@@ -54,6 +63,7 @@ before(() => {
   // The scope rule depends on no ancestor of tmp being a git repository.
   assert.equal(runGit(GIT, tmp, ['rev-parse', '--show-toplevel']).ok, false, `${tmp} must not be inside a git repository`);
   dataDir = mkdir('fleet-data');
+  fakeHome = mkdir('home');
 
   dirs.plain = mkdir('plain');
 
@@ -417,5 +427,73 @@ describe('skill (version-neutral)', () => {
     assert.match(skill, /`kb_capabilities` reports a `semantic` field/);
     assert.match(skill, /`E-KB-OFF` \| Member sessions only/);
     assert.match(skill, /Never put a secret, token, credential or personal data in a `kb_query`/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Interim marketplace copy versus apra-fleet's built-in copy.
+// ---------------------------------------------------------------------------
+describe('interim copy hand-over', () => {
+  function layBuiltin(home, { listed = true } = {}) {
+    const dir = builtinPluginsDir(home);
+    fs.mkdirSync(path.join(dir, 'fleet-kb', '.claude-plugin'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.claude-plugin'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'fleet-kb', '.claude-plugin', 'plugin.json'), '{"name":"fleet-kb"}');
+    fs.writeFileSync(path.join(dir, '.claude-plugin', 'marketplace.json'), JSON.stringify({
+      name: 'apra-fleet-local',
+      plugins: [{ name: 'fleet-status', source: './fleet-status' }, ...(listed ? [{ name: 'fleet-kb', source: './fleet-kb' }] : [])],
+    }));
+    return path.join(dir, 'fleet-kb');
+  }
+  const interimRoot = () => path.join(tmp, 'claude', 'plugins', 'cache', 'apra', 'fleet-kb', '0.1.0');
+
+  test('the copy under apra-fleet\'s claude-plugins folder, or from its marketplace cache, is the built-in one', () => {
+    const home = mkdir('home-role');
+    assert.equal(isBuiltinCopy(path.join(builtinPluginsDir(home), 'fleet-kb'), home), true);
+    assert.equal(isBuiltinCopy(path.join(tmp, 'claude', 'plugins', 'cache', 'apra-fleet-local', 'fleet-kb', '0.1.0'), home), true);
+    assert.equal(isBuiltinCopy(interimRoot(), home), false);
+    assert.equal(isBuiltinCopy(PLUGIN, home), false);
+  });
+
+  test('built-in presence needs the plugin folder and a marketplace entry naming it', () => {
+    const home = mkdir('home-presence');
+    assert.equal(builtinInstalled(home), false);
+    layBuiltin(home, { listed: false });
+    assert.equal(builtinInstalled(home), false);
+    layBuiltin(home);
+    assert.equal(builtinInstalled(home), true);
+    fs.writeFileSync(path.join(builtinPluginsDir(home), '.claude-plugin', 'marketplace.json'), 'not json');
+    assert.equal(builtinInstalled(home), false);
+  });
+
+  test('only the interim copy, and only when the built-in one is installed, asks for its own removal', () => {
+    const home = mkdir('home-notice');
+    assert.equal(interimNotice(interimRoot(), home), undefined);
+    const builtinRoot = layBuiltin(home);
+    assert.equal(interimNotice(interimRoot(), home), INTERIM_NOTICE);
+    assert.equal(interimNotice(builtinRoot, home), undefined);
+    assert.match(INTERIM_NOTICE, /claude plugin uninstall fleet-kb@apra$/);
+  });
+
+  test('the notice keeps the scope and rules, is not dropped by the cap, and appears in the no-scope warning too', () => {
+    const home = mkdir('home-output');
+    layBuiltin(home);
+    const withRules = contextOf(buildOutput({ cwd: dirs.repo }, cleanEnv(), { pluginRoot: interimRoot(), home }));
+    assert.ok(withRules.includes(INTERIM_NOTICE));
+    assert.match(withRules, /^6\. /m);
+    const capped = renderContext({ kind: 'repo', folder: '/r', repository: 'h/o/r' }, { notice: INTERIM_NOTICE, cap: 1200 });
+    assert.ok(capped.includes(INTERIM_NOTICE));
+    const warn = contextOf(buildOutput({ cwd: dirs.plain }, cleanEnv(), { pluginRoot: interimRoot(), home }));
+    assert.ok(warn.includes(INTERIM_NOTICE));
+    const builtin = contextOf(buildOutput({ cwd: dirs.repo }, cleanEnv(), { pluginRoot: path.join(builtinPluginsDir(home), 'fleet-kb'), home }));
+    assert.ok(!builtin.includes(INTERIM_NOTICE));
+  });
+
+  test('the hook process finds the built-in copy under the user home and adds the notice', () => {
+    const home = mkdir('home-process');
+    layBuiltin(home);
+    const r = runHook(JSON.stringify({ cwd: dirs.repo }), { env: cleanEnv({ HOME: home, USERPROFILE: home, CLAUDE_PLUGIN_ROOT: interimRoot() }) });
+    assert.equal(r.status, 0);
+    assert.ok(contextOf(r.stdout).includes(INTERIM_NOTICE));
   });
 });

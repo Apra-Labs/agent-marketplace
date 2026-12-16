@@ -1,5 +1,10 @@
 # fleet-kb
 
+<!-- interim:start -->
+> **Interim until apra-fleet 0.4.7 ships this plugin built in; then `apra-fleet install` replaces it.**
+> See Install below.
+<!-- interim:end -->
+
 Helps everyday, interactive Claude Code sessions use [apra-fleet](https://github.com/Apra-Labs/apra-fleet)'s
 knowledge bank (the `kb_*` tools) well. After `apra-fleet install`, every session has the kb_*
 tools, but nothing tells it when to use them, and a session opened in the wrong folder only finds
@@ -32,10 +37,18 @@ Nothing is captured automatically. The plugin never calls a kb_* tool itself.
 
 ## Install
 
-```
-/plugin marketplace add Apra-Labs/agent-marketplace
-/plugin install fleet-kb@apra
-```
+1. apra-fleet builds that ship this plugin install it with `apra-fleet install` (Claude Code), as
+   `fleet-kb@apra-fleet-local`, next to fleet-status; `apra-fleet uninstall` removes it.
+2. With an earlier apra-fleet, install it from the Apra Labs plugin marketplace:
+
+   ```
+   /plugin marketplace add Apra-Labs/agent-marketplace
+   /plugin install fleet-kb@apra
+   ```
+
+   A later `apra-fleet install` that ships the plugin removes this copy (`fleet-kb@apra`) for you.
+   If it could not, the session-start note asks you to run `claude plugin uninstall fleet-kb@apra`.
+   Claude Code loads only one plugin named `fleet-kb`, so the two copies never run side by side.
 
 ## How the scope line is worked out
 
@@ -67,7 +80,8 @@ settings):
 | 2 | `FLEET_KB_HOOK=scope-only` | only the scope line, no rules; for people who keep their own KB rules in `CLAUDE.md` |
 | 3 | `APRA_FLEET_KB_RULES=off` | same as `off`; honoured so a fleet that sets it for dispatched sessions turns the note off there |
 
-Or disable the plugin: `/plugin disable fleet-kb@apra`.
+Or disable the plugin: `/plugin disable fleet-kb@apra-fleet-local` (or `fleet-kb@apra`, whichever
+you have).
 
 ## Coexisting with your CLAUDE.md
 
@@ -97,13 +111,24 @@ local policy in `CLAUDE.md` (who to ask, which repositories are accepted, data r
 hooks/hooks.json            SessionStart: startup|resume|clear|compact
 hooks/session-start.mjs     the hook (Node >= 18, no dependencies)
 skills/kb/SKILL.md          /fleet-kb:kb
-tests/                      node:test; not loaded by Claude Code
+tests/                      node:test or vitest; not loaded by Claude Code, not shipped by apra-fleet
 ```
 
 ## Test
 
-From the repository root: `npm test`. The tests create git repositories in a temporary folder; they
+The test files run under `node --test` (the plugin marketplace's `npm test`) and under vitest
+(apra-fleet's `npm test` imports them). They create git repositories in a temporary folder and
 never touch a KB or the network.
+
+## Two copies, one source
+
+This folder is kept identical in the Apra Labs plugin marketplace (`plugins/fleet-kb`) and in
+apra-fleet (`plugins/claude-code/fleet-kb`). The only allowed difference is the interim text: the
+block between the `interim:start` and `interim:end` markers in this README and the matching
+sentence at the end of the `plugin.json` description, which only the marketplace copy carries.
+`tests/sync-fingerprint.test.mjs` hashes everything else and pins the result; a change to either
+copy fails it until the pin is updated, and the same change and pin must then land in the other
+repository.
 
 ## License
 

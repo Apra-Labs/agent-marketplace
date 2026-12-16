@@ -4,7 +4,14 @@
 // Prints one hook JSON object whose additionalContext tells the session
 //   1. its apra-fleet KB scope, resolved the way apra-fleet 0.4.6 resolves an
 //      interactive (FULL) session's scope, or that kb_* calls will fail here;
-//   2. short, versioned KB usage rules.
+//   2. short, versioned KB usage rules;
+//   3. when this is an interim copy installed from a plugin marketplace and
+//      apra-fleet has since installed its own built-in copy, one line asking the
+//      user to remove the interim one (Claude Code loads only one plugin of a
+//      given name, so the interim copy would otherwise keep shadowing it).
+//
+// The same files ship in both places; the hook tells the copies apart by where
+// it runs from.
 //
 // It makes no network call, reads no fleet config or secret, and never prints a
 // raw remote URL (only the normalised `host/path`, which carries no credentials).
@@ -232,12 +239,12 @@ export function scopeLines(scope) {
  * The additionalContext text, at most `cap` characters, or '' when there is
  * nothing worth saying. mode: 'full' (default) or 'scope-only'.
  */
-export function renderContext(scope, { mode = 'full', cap = MAX_CHARS } = {}) {
+export function renderContext(scope, { mode = 'full', cap = MAX_CHARS, notice } = {}) {
   const scopePart = scopeLines(scope);
   if (scopePart.length === 0) return '';
   // Rules are only useful when kb_* calls can succeed.
   const rulesApply = scope.kind === 'repo' && mode !== 'scope-only';
-  const head = [HEADER, ...scopePart];
+  const head = [HEADER, ...scopePart, ...(notice ? [notice] : [])];
   if (!rulesApply) return fit(head.join('\n'), cap);
 
   const optional = [...OPTIONAL_RULES];
@@ -274,9 +281,53 @@ function fleetDataDir(env) {
   return env.APRA_FLEET_DATA_DIR || path.join(os.homedir(), '.apra-fleet', 'data');
 }
 
+// apra-fleet installs the plugins it ships into a local folder marketplace named
+// apra-fleet-local under <home>/.apra-fleet/claude-plugins (always the home
+// folder: apra-fleet has no override for it).
+export const BUILTIN_MARKETPLACE = 'apra-fleet-local';
+export const INTERIM_ID = 'fleet-kb@apra';
+export const INTERIM_NOTICE = 'Tell the user once: apra-fleet now installs fleet-kb itself, but this interim copy (' +
+  INTERIM_ID + ') is still installed and takes its place. Remove it with: claude plugin uninstall ' + INTERIM_ID;
+
+export function builtinPluginsDir(home = os.homedir()) {
+  return path.join(home, '.apra-fleet', 'claude-plugins');
+}
+
+function isInside(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/** True when this plugin copy is the one apra-fleet installed (read in place or from Claude's cache). */
+export function isBuiltinCopy(pluginRoot, home = os.homedir()) {
+  const root = path.resolve(pluginRoot);
+  return isInside(root, builtinPluginsDir(home)) ||
+    root.split(/[\\/]+/).some((part) => part.toLowerCase() === BUILTIN_MARKETPLACE);
+}
+
+/** True when apra-fleet's local marketplace holds fleet-kb. Two local reads, no network. */
+export function builtinInstalled(home = os.homedir()) {
+  try {
+    const dir = builtinPluginsDir(home);
+    if (!fs.existsSync(path.join(dir, 'fleet-kb', '.claude-plugin', 'plugin.json'))) return false;
+    const market = JSON.parse(fs.readFileSync(path.join(dir, '.claude-plugin', 'marketplace.json'), 'utf8'));
+    return market?.name === BUILTIN_MARKETPLACE && Array.isArray(market.plugins) &&
+      market.plugins.some((p) => p?.name === 'fleet-kb');
+  } catch {
+    return false;
+  }
+}
+
+/** The interim-copy line, or undefined when this is the built-in copy or there is none. */
+export function interimNotice(pluginRoot, home = os.homedir()) {
+  return !isBuiltinCopy(pluginRoot, home) && builtinInstalled(home) ? INTERIM_NOTICE : undefined;
+}
+
+const OWN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
 /**
  * The hook's stdout for one invocation ('' for nothing). Pure apart from git and
- * one directory stat; `deps.git` replaces the git runner in tests.
+ * a few local file checks; `deps` (git, gitPath, pluginRoot, home) replace them in tests.
  */
 export function buildOutput(input, env = process.env, deps = {}) {
   const mode = hookMode(env);
@@ -289,7 +340,9 @@ export function buildOutput(input, env = process.env, deps = {}) {
   const dir = env.CLAUDE_PROJECT_DIR || (typeof input?.cwd === 'string' ? input.cwd : '') || process.cwd();
   const gitPath = deps.gitPath !== undefined ? deps.gitPath : findGit(env);
   const git = deps.git || ((folder, args, opts) => runGit(gitPath, folder, args, opts));
-  const context = renderContext(resolveScope(dir, git), { mode });
+  const pluginRoot = deps.pluginRoot || env.CLAUDE_PLUGIN_ROOT || OWN_ROOT;
+  const notice = interimNotice(pluginRoot, deps.home || os.homedir());
+  const context = renderContext(resolveScope(dir, git), { mode, notice });
   if (!context) return '';
   return JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } });
 }
