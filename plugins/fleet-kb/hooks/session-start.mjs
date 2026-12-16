@@ -5,16 +5,15 @@
 //   1. its apra-fleet KB scope, resolved the way apra-fleet 0.4.6 resolves an
 //      interactive (FULL) session's scope, or that kb_* calls will fail here;
 //   2. short, versioned KB usage rules;
-//   3. when this is an interim copy installed from a plugin marketplace and
-//      apra-fleet has since installed its own built-in copy, one line asking the
-//      user to remove the interim one (Claude Code loads only one plugin of a
-//      given name, so the interim copy would otherwise keep shadowing it).
+// It prints nothing in a non-interactive session (claude -p, the Agent SDK),
+// which is how apra-fleet dispatches work, unless FLEET_KB_HEADLESS=on.
 //
-// The same files ship in both places; the hook tells the copies apart by where
-// it runs from. apra-fleet builds that ship the built-in copy also send the
-// rules to every interactive session as MCP server instructions, generated from
-// serverInstructions() below; when such a build is installed the hook prints the
-// scope (and the notice) only, so the rules never appear twice.
+// Pending until apra-fleet ships this plugin built in: the same files are meant
+// to ship in both places, and the hook tells the copies apart by where it runs
+// from. Those apra-fleet builds would send the rules to every interactive
+// session as MCP server instructions, generated from serverInstructions() below,
+// so the built-in copy prints the scope only. When the built-in copy is found,
+// this marketplace copy prints only a one-line notice that it can be removed.
 //
 // It makes no network call, reads no fleet config or secret, and never prints a
 // raw remote URL (only the normalised `host/path`, which carries no credentials).
@@ -29,9 +28,12 @@ import { fileURLToPath } from 'node:url';
 
 export const PLUGIN_VERSION = '0.1.0';
 // Bump whenever the rule wording changes, so observed behaviour maps to one wording.
-export const RULES_VERSION = 1;
+export const RULES_VERSION = 2;
 export const MAX_CHARS = 2200;
 export const GIT_TIMEOUT_MS = 1500;
+export const STDIN_TIMEOUT_MS = 2000;
+export const MIN_FLEET_VERSION = [0, 4, 6];
+export const INSTALL_URL = 'https://github.com/Apra-Labs/apra-fleet/blob/main/docs/install.md';
 
 // ---------------------------------------------------------------------------
 // Repository identity: a port of normaliseRepositoryRemote and its helpers from
@@ -205,7 +207,7 @@ export function resolveScope(dir, git) {
 // ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
-const HEADER = `[fleet-kb rules v${RULES_VERSION} | plugin ${PLUGIN_VERSION}] apra-fleet knowledge bank (kb_* tools). Ignore this block if this session has no mcp__apra-fleet__kb_* tools.`;
+const HEADER = `[fleet-kb rules v${RULES_VERSION} | plugin ${PLUGIN_VERSION} | needs apra-fleet 0.4.6+] apra-fleet knowledge bank (kb_* tools). Ignore this block if this session has no mcp__apra-fleet__kb_* tools.`;
 
 /**
  * The usage rules, shared by this hook and apra-fleet's MCP server instructions.
@@ -217,12 +219,12 @@ export function kbRules({ instructionsFile = "the user's CLAUDE.md", skill = 'th
     core: [
       `1. If your prompt or ${instructionsFile} gives its own KB procedure, follow it instead of these rules.`,
   '2. Recall: at the start of a code task (not trivial edits), before exploring, call kb_query on the topic once with confidence ["CONFIRMED","INFERRED"] and limit 5. Query again only when stuck or surprised. Name the entries you used. Treat an INFERRED entry as a lead to check in the code, not as a fact.',
-      '3. Capture only when you were misled, or found a cross-file trap that will mislead the next developer and you know the fix; or a rule several files follow that nothing enforces. Self-check: would one minute in any single cited file reveal it? Yes: no capture. No: kb_query the claim itself (a new query, even if you queried the topic), then kb_capture if absent: symptom, cause, fix; one claim per entry; source_files = 3-6 committed and pushed files showing it; symbols = the functions or classes it is about. No status, plans, guesses, secrets or personal data. Never pass scope "global" to share an entry; global entries stay on this machine. Correcting an entry is not a capture. Read-only tasks still capture.',
+      '3. Capture only when you were misled, or found a cross-file trap that will mislead the next developer and you know the fix; or a rule several files follow that nothing enforces. Self-check: would one minute in any single cited file reveal it? Yes: no capture. No: kb_query the claim itself (a new query, even if you queried the topic), then kb_capture if absent: symptom, cause, fix; one claim per entry; source_files = 3-6 committed and pushed files showing it; symbols = the functions or classes it is about. No status, plans, guesses, secrets or personal data. Never pass scope "global" to share an entry; global entries stay on this machine. Correcting an entry is not a capture.',
     ],
     optional: [
       '4. If a capture is refused, report the refusal as it is. Do not push, drop cited files or reword the entry to get it admitted.',
       '5. If an entry you used proves wrong against the code, kb_feedback it with its id and what the code actually does; if that answers E-KB-HTTP-UNSUPPORTED, tell the user the id and the correction instead. Never flag an entry just because it is incomplete.',
-      '6. Never call kb_promote. Trust is raised by review, not by the session that wrote or used the entry.',
+      "6. Never call kb_promote yourself; trust is raised by review. This does not change any promotions your task's own instructions ask you to list.",
       `More detail and error help: ${skill}.`,
     ],
     shortened: `(rules shortened to fit; ${skill} has all of them)`,
@@ -263,8 +265,8 @@ const HOOK_RULES = kbRules();
 
 /** Who the scope lines tell the user to open, per client the hook runs in. */
 export const CLIENTS = {
-  claude: { opener: 'Claude Code', several: ' (claude agents runs several side by side)' },
-  agy: { opener: 'the agent CLI', several: '' },
+  claude: { opener: 'Claude Code' },
+  agy: { opener: 'the agent CLI' },
 };
 
 export function scopeLines(scope, client = CLIENTS.claude) {
@@ -275,7 +277,7 @@ export function scopeLines(scope, client = CLIENTS.claude) {
         ? `KB scope for this session: ${scope.repository} (repository folder ${where(scope.folder)}). It is fixed for the session: cd does not change it.`
         : `KB scope for this session: the repository at ${where(scope.folder)}. Its origin is not a network remote, so a remote HTTP KB provider gets no repository identity for it; a local KB works. It is fixed for the session: cd does not change it.`];
     case 'not-a-repo':
-      return [`KB scope: none. This folder (${where(scope.folder)}) is not inside a git repository, so every kb_* call in this session will fail with E-SELF-NOT-A-REPO. Do not call kb_* tools, and do not run git init to get past it. If the user asks about the knowledge bank, tell them to open ${client.opener} inside the repository: one session per repository${client.several}.`];
+      return [`[fleet-kb] KB scope: none, not a git repository: kb_* calls fail (E-SELF-NOT-A-REPO); skip them, never git init. For the KB, open ${client.opener} in a repository.`];
     case 'no-remote':
       return [`KB scope: none. The repository at ${where(scope.folder)} has no origin remote, so every kb_* call in this session will fail with E-SELF-NO-REMOTE. Do not call kb_* tools, and do not add a remote to get past it. Code tools still work. If the user asks about the knowledge bank, tell them to open ${client.opener} inside a repository that has an origin remote.`];
     default:
@@ -287,12 +289,14 @@ export function scopeLines(scope, client = CLIENTS.claude) {
  * The additionalContext text, at most `cap` characters, or '' when there is
  * nothing worth saying. mode: 'full' (default) or 'scope-only'.
  */
-export function renderContext(scope, { mode = 'full', cap = MAX_CHARS, notice, client } = {}) {
+export function renderContext(scope, { mode = 'full', cap = MAX_CHARS, client } = {}) {
   const scopePart = scopeLines(scope, client);
   if (scopePart.length === 0) return '';
+  // Outside a repository the one short line is all a session needs.
+  if (scope.kind === 'not-a-repo') return fit(scopePart.join('\n'), cap);
   // Rules are only useful when kb_* calls can succeed.
   const rulesApply = scope.kind === 'repo' && mode !== 'scope-only';
-  const head = [HEADER, ...scopePart, ...(notice ? [notice] : [])];
+  const head = [HEADER, ...scopePart];
   if (!rulesApply) return fit(head.join('\n'), cap);
   return renderRules(head, HOOK_RULES, cap);
 }
@@ -316,8 +320,48 @@ export function hookMode(env) {
   return 'full';
 }
 
+const ON = ['on', '1', 'true', 'yes'];
+
+/**
+ * True in a non-interactive session: claude -p and the Agent SDK set
+ * CLAUDE_CODE_ENTRYPOINT to sdk-cli, sdk-ts or sdk-py, also when the parent
+ * process carried cli. apra-fleet dispatches members with claude -p.
+ * FLEET_KB_HEADLESS=on keeps the note in such sessions.
+ */
+export function skipHeadless(env) {
+  if (ON.includes(String(env.FLEET_KB_HEADLESS || '').trim().toLowerCase())) return false;
+  return /^sdk-/i.test(String(env.CLAUDE_CODE_ENTRYPOINT || '').trim());
+}
+
 function fleetDataDir(env) {
   return env.APRA_FLEET_DATA_DIR || path.join(os.homedir(), '.apra-fleet', 'data');
+}
+
+/** [major, minor, patch] of an apra-fleet version such as v0.4.6_abc123, or undefined. */
+export function parseFleetVersion(value) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:_[0-9A-Za-z]+)?$/.exec(String(value ?? '').trim());
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
+}
+
+function below(a, b) {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
+  return false;
+}
+
+/**
+ * The version of the running apra-fleet server when it is below 0.4.6, else
+ * undefined. Every apra-fleet server from 0.4.4 on records its version in
+ * <data dir>/server.json while it runs (src/index.ts). Absent or unreadable:
+ * undefined, and the header's "needs apra-fleet 0.4.6+" is the only check.
+ */
+export function fleetTooOld(dataDir) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8'))?.version;
+    const v = parseFleetVersion(raw);
+    return v && below(v, MIN_FLEET_VERSION) ? String(raw) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // apra-fleet installs the plugins it ships into a local folder marketplace named
@@ -325,8 +369,8 @@ function fleetDataDir(env) {
 // folder: apra-fleet has no override for it).
 export const BUILTIN_MARKETPLACE = 'apra-fleet-local';
 export const INTERIM_ID = 'fleet-kb@apra';
-export const INTERIM_NOTICE = 'Tell the user once: apra-fleet now installs fleet-kb itself, but this interim copy (' +
-  INTERIM_ID + ') is still installed and takes its place. Remove it with: claude plugin uninstall ' + INTERIM_ID;
+export const INTERIM_NOTICE = "[fleet-kb] Tell the user once: apra-fleet's built-in fleet-kb is active; you can uninstall " +
+  INTERIM_ID + ' (claude plugin uninstall ' + INTERIM_ID + ').';
 
 export function builtinPluginsDir(home = os.homedir()) {
   return path.join(home, '.apra-fleet', 'claude-plugins');
@@ -357,14 +401,6 @@ export function builtinInstalled(home = os.homedir()) {
   }
 }
 
-/**
- * True when the apra-fleet build installed here sends the rules as MCP server
- * instructions: it is the build that ships the built-in copy.
- */
-export function serverSendsRules(pluginRoot, home = os.homedir()) {
-  return isBuiltinCopy(pluginRoot, home) || builtinInstalled(home);
-}
-
 /** The interim-copy line, or undefined when this is the built-in copy or there is none. */
 export function interimNotice(pluginRoot, home = os.homedir()) {
   return !isBuiltinCopy(pluginRoot, home) && builtinInstalled(home) ? INTERIM_NOTICE : undefined;
@@ -383,7 +419,8 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
   const mode = hookMode(env);
   if (mode === 'off') return '';
   // No fleet data dir on this machine: no local fleet server, so no kb_* scope.
-  if (!fs.existsSync(fleetDataDir(env))) return '';
+  const dataDir = fleetDataDir(env);
+  if (!fs.existsSync(dataDir)) return '';
   if (format === 'agy') {
     const dir = (typeof input?.cwd === 'string' && input.cwd) ||
       (Array.isArray(input?.workspacePaths) && typeof input.workspacePaths[0] === 'string' && input.workspacePaths[0]) || process.cwd();
@@ -395,34 +432,64 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
 
   // CLAUDE_PROJECT_DIR is the folder the session was opened in, which is what
   // Claude Code offers fleet as its MCP root; the hook's cwd can drift after a cd.
+  if (skipHeadless(env)) return '';
+  const say = (context) => (context
+    ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } })
+    : '');
+  const pluginRoot = deps.pluginRoot || env.CLAUDE_PLUGIN_ROOT || OWN_ROOT;
+  const home = deps.home || os.homedir();
+  // apra-fleet's own copy is installed: it says the scope; this copy only says it can go.
+  const notice = interimNotice(pluginRoot, home);
+  if (notice) return say(notice);
+  const old = fleetTooOld(dataDir);
+  if (old) {
+    return say(`[fleet-kb] apra-fleet ${old} is running; fleet-kb's KB rules need apra-fleet 0.4.6 or later, so none are added. Upgrade: ${INSTALL_URL}`);
+  }
+
+  // CLAUDE_PROJECT_DIR is the folder the session was opened in, which is what
+  // Claude Code offers fleet as its MCP root; the hook's cwd can drift after a cd.
   const dir = env.CLAUDE_PROJECT_DIR || (typeof input?.cwd === 'string' ? input.cwd : '') || process.cwd();
   const gitPath = deps.gitPath !== undefined ? deps.gitPath : findGit(env);
   const git = deps.git || ((folder, args, opts) => runGit(gitPath, folder, args, opts));
-  const pluginRoot = deps.pluginRoot || env.CLAUDE_PLUGIN_ROOT || OWN_ROOT;
-  const home = deps.home || os.homedir();
-  const notice = interimNotice(pluginRoot, home);
-  // The server already sent the rules: say only the scope, never the rules twice.
-  const effective = mode === 'full' && serverSendsRules(pluginRoot, home) ? 'scope-only' : mode;
-  const context = renderContext(resolveScope(dir, git), { mode: effective, notice });
-  if (!context) return '';
-  return JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } });
+  // apra-fleet's own copy: that build sends the rules as server instructions.
+  const effective = mode === 'full' && isBuiltinCopy(pluginRoot, home) ? 'scope-only' : mode;
+  return say(renderContext(resolveScope(dir, git), { mode: effective }));
 }
 
-function readStdin() {
-  try {
-    if (process.stdin.isTTY) return {};
-    const raw = fs.readFileSync(0, 'utf8');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
+/**
+ * The hook input JSON, or {} when stdin is a terminal, is not JSON, or does not
+ * reach end of input within `timeoutMs` (a launcher that never closes stdin
+ * must not hold the session until the hook timeout).
+ */
+export function readStdin(stream = process.stdin, timeoutMs = STDIN_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    if (stream.isTTY) { resolve({}); return; }
+    let raw = '';
+    let done = false;
+    const finish = (text) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      stream.destroy();
+      try {
+        const parsed = JSON.parse(text);
+        resolve(parsed && typeof parsed === 'object' ? parsed : {});
+      } catch {
+        resolve({});
+      }
+    };
+    const timer = setTimeout(() => finish(''), timeoutMs);
+    stream.setEncoding('utf8');
+    stream.on('data', (chunk) => { raw += chunk; });
+    stream.on('end', () => finish(raw));
+    stream.on('error', () => finish(''));
+  });
 }
 
-function main() {
+async function main() {
   try {
     const format = process.argv.includes('--format=agy') ? 'agy' : 'claude';
-    const out = buildOutput(readStdin(), process.env, {}, format);
+    const out = buildOutput(await readStdin(), process.env, {}, format);
     if (out) process.stdout.write(out + '\n');
   } catch {
     // Never block or disturb a session.

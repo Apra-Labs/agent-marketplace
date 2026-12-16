@@ -13,13 +13,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   normaliseRepositoryRemote, resolveScope, renderContext, buildOutput, runGit, findGit, hookMode,
-  isBuiltinCopy, builtinInstalled, interimNotice, builtinPluginsDir, serverSendsRules,
-  kbRules, serverInstructions, SERVER_INSTRUCTIONS_MAX,
-  PLUGIN_VERSION, RULES_VERSION, MAX_CHARS, INTERIM_NOTICE,
+  isBuiltinCopy, builtinInstalled, interimNotice, builtinPluginsDir,
+  kbRules, serverInstructions, SERVER_INSTRUCTIONS_MAX, skipHeadless, parseFleetVersion, fleetTooOld,
+  PLUGIN_VERSION, RULES_VERSION, MAX_CHARS, INTERIM_NOTICE, STDIN_TIMEOUT_MS,
 } from '../hooks/session-start.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -48,7 +48,9 @@ const realGit = (folder, args, opts) => runGit(GIT, folder, args, opts);
 // An environment with no inherited session state: the test itself may run inside Claude Code.
 function cleanEnv(extra = {}) {
   const env = { ...process.env, APRA_FLEET_DATA_DIR: dataDir, HOME: fakeHome, USERPROFILE: fakeHome, ...extra };
-  for (const k of ['CLAUDE_PROJECT_DIR', 'FLEET_KB_HOOK', 'APRA_FLEET_KB_RULES']) if (!(k in extra)) delete env[k];
+  for (const k of ['CLAUDE_PROJECT_DIR', 'FLEET_KB_HOOK', 'APRA_FLEET_KB_RULES', 'CLAUDE_CODE_ENTRYPOINT', 'FLEET_KB_HEADLESS']) {
+    if (!(k in extra)) delete env[k];
+  }
   return env;
 }
 function runHook(stdin, { env = cleanEnv(), cwd = tmp } = {}) {
@@ -226,19 +228,24 @@ describe('renderContext', () => {
 
   test('a resolved scope gets the header, the scope line and all six rules, under the cap', () => {
     const text = renderContext(repoScope);
-    assert.ok(text.startsWith(`[fleet-kb rules v${RULES_VERSION} | plugin ${PLUGIN_VERSION}]`));
+    assert.ok(text.startsWith(`[fleet-kb rules v${RULES_VERSION} | plugin ${PLUGIN_VERSION} | needs apra-fleet 0.4.6+]`));
     assert.match(text, /KB scope for this session: example\.invalid\/acme\/widgets \(repository folder C:\/work\/widgets\)/);
     for (const n of [1, 2, 3, 4, 5, 6]) assert.match(text, new RegExp(`^${n}\\. `, 'm'));
     assert.match(text, /confidence \["CONFIRMED","INFERRED"\] and limit 5/);
-    assert.match(text, /Never call kb_promote/);
+    assert.match(text, /Never call kb_promote yourself/);
+    assert.match(text, /does not change any promotions your task's own instructions ask you to list/);
+    assert.doesNotMatch(text, /Read-only tasks/);
     assert.ok(text.length <= MAX_CHARS, `${text.length} chars`);
   });
 
   test('no-scope cases carry no rules, so they cannot prompt failing kb calls', () => {
     const notRepo = renderContext({ kind: 'not-a-repo', folder: '/home/u/work' });
     assert.match(notRepo, /E-SELF-NOT-A-REPO/);
-    assert.match(notRepo, /do not run git init/);
+    assert.match(notRepo, /never git init/);
     assert.doesNotMatch(notRepo, /^1\. /m);
+    // One short line: it lands in every session opened outside a repository.
+    assert.equal(notRepo.split('\n').length, 1);
+    assert.ok(notRepo.length < 200, `${notRepo.length} chars`);
     const noRemote = renderContext({ kind: 'no-remote', folder: '/home/u/work/r' });
     assert.match(noRemote, /E-SELF-NO-REMOTE/);
     assert.doesNotMatch(noRemote, /^1\. /m);
@@ -272,10 +279,10 @@ describe('renderContext', () => {
     const text = renderContext({ kind: 'repo', folder: '/r', repository: 'h/o/r' });
     const rules = text.split('\n').slice(2).join('\n');
     const hash = crypto.createHash('sha256').update(rules).digest('hex').slice(0, 16);
-    assert.deepEqual({ RULES_VERSION, hash }, { RULES_VERSION: 1, hash: PINNED_RULES_HASH });
+    assert.deepEqual({ RULES_VERSION, hash }, { RULES_VERSION: 2, hash: PINNED_RULES_HASH });
   });
 });
-const PINNED_RULES_HASH = '566e12997a92811a';
+const PINNED_RULES_HASH = 'd924d0560fff02f8';
 
 // ---------------------------------------------------------------------------
 // The hook as Claude Code runs it: stdin JSON in, hook JSON out, exit 0.
@@ -301,7 +308,7 @@ describe('hook process', () => {
   test('a non-repository folder gets the warning', () => {
     const r = runHook(JSON.stringify({ cwd: dirs.plain, source: 'resume' }));
     assert.equal(r.status, 0);
-    assert.match(contextOf(r.stdout), /KB scope: none\..*E-SELF-NOT-A-REPO/s);
+    assert.match(contextOf(r.stdout), /KB scope: none, not a git repository.*E-SELF-NOT-A-REPO/s);
   });
 
   test('CLAUDE_PROJECT_DIR wins over a cwd that drifted', () => {
@@ -351,6 +358,62 @@ describe('hook process', () => {
     const r = runHook(JSON.stringify({ cwd: path.join(tmp, 'gone') }));
     assert.equal(r.status, 0);
     assert.equal(r.stdout, '');
+  });
+
+  test('a non-interactive session (claude -p, Agent SDK) gets nothing unless FLEET_KB_HEADLESS=on', () => {
+    for (const ep of ['sdk-cli', 'sdk-ts', 'sdk-py']) {
+      const r = runHook(JSON.stringify({ cwd: dirs.repo }), { env: cleanEnv({ CLAUDE_CODE_ENTRYPOINT: ep }) });
+      assert.equal(r.status, 0, ep);
+      assert.equal(r.stdout, '', ep);
+    }
+    const forced = runHook(JSON.stringify({ cwd: dirs.repo }), { env: cleanEnv({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli', FLEET_KB_HEADLESS: 'on' }) });
+    assert.match(contextOf(forced.stdout), /^2\. Recall/m);
+    const interactive = runHook(JSON.stringify({ cwd: dirs.repo }), { env: cleanEnv({ CLAUDE_CODE_ENTRYPOINT: 'cli' }) });
+    assert.match(contextOf(interactive.stdout), /^2\. Recall/m);
+    assert.equal(skipHeadless({}), false);
+    assert.equal(skipHeadless({ CLAUDE_CODE_ENTRYPOINT: 'claude-vscode' }), false);
+    assert.equal(skipHeadless({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli', FLEET_KB_HEADLESS: 'off' }), true);
+  });
+
+  test('stdin left open does not hold the session: the hook goes on with empty input', async () => {
+    assert.equal(STDIN_TIMEOUT_MS, 2000);
+    const child = spawn(process.execPath, [HOOK], { env: cleanEnv(), cwd: dirs.repo, windowsHide: true });
+    let out = '';
+    child.stdout.on('data', (c) => { out += c; });
+    child.stdin.write('{"cwd": '); // partial input, never closed
+    const started = Date.now();
+    const code = await new Promise((resolve) => {
+      const kill = setTimeout(() => { child.kill(); resolve('killed'); }, 8000);
+      child.on('exit', (c) => { clearTimeout(kill); resolve(c); });
+    });
+    assert.equal(code, 0);
+    assert.ok(Date.now() - started < 8000);
+    assert.match(contextOf(out), /example\.invalid\/acme\/widgets/); // fell back to the process cwd
+  });
+
+  test('a running apra-fleet below 0.4.6 gets one line and no rules', () => {
+    const data = mkdir('fleet-data-old');
+    fs.writeFileSync(path.join(data, 'server.json'), JSON.stringify({ pid: 1, port: 1, version: 'v0.4.5_abc123' }));
+    const r = runHook(JSON.stringify({ cwd: dirs.repo }), { env: cleanEnv({ APRA_FLEET_DATA_DIR: data }) });
+    const ctx = contextOf(r.stdout);
+    assert.equal(ctx.split('\n').length, 1);
+    assert.match(ctx, /apra-fleet v0\.4\.5_abc123 is running; .*need apra-fleet 0\.4\.6 or later/);
+    assert.doesNotMatch(ctx, /Recall/);
+    for (const version of ['v0.4.6_abc123', 'v0.4.10', '0.5.0', 'v0.0.0-unknown', 42]) {
+      fs.writeFileSync(path.join(data, 'server.json'), JSON.stringify({ version }));
+      assert.equal(fleetTooOld(data), undefined, String(version));
+    }
+    fs.writeFileSync(path.join(data, 'server.json'), 'not json');
+    assert.equal(fleetTooOld(data), undefined);
+  });
+
+  test('versions compare numerically per part, ignoring a leading v and a _<build> suffix', () => {
+    assert.deepEqual(parseFleetVersion('v0.4.10_9f1e2d'), [0, 4, 10]);
+    assert.deepEqual(parseFleetVersion('0.4.9'), [0, 4, 9]);
+    assert.equal(parseFleetVersion('v0.0.0-unknown'), undefined);
+    const dir = mkdir('fleet-data-cmp');
+    fs.writeFileSync(path.join(dir, 'server.json'), JSON.stringify({ version: 'v0.3.99' }));
+    assert.equal(fleetTooOld(dir), 'v0.3.99');
   });
 
   test('buildOutput with a git that times out prints nothing', () => {
@@ -419,7 +482,10 @@ describe('skill (version-neutral)', () => {
 
   test('the skill keeps 0.4.6 as the minimum and never keys advice on a later version number', () => {
     assert.match(skill, /Requires apra-fleet 0\.4\.6 or later/);
-    assert.doesNotMatch(skill, /0\.4\.(?:[7-9]|\d\d)|0\.(?:[5-9]|\d\d)\.\d/);
+    // The one allowed later number is the worked example of how to compare versions.
+    const example = '0.4.10 is later than 0.4.9';
+    assert.ok(skill.includes(example));
+    assert.doesNotMatch(skill.replace(example, ''), /0\.4\.(?:[7-9]|\d\d)|0\.(?:[5-9]|\d\d)\.\d/);
   });
 
   test('later-build features are conditioned on what the session can observe', () => {
@@ -459,7 +525,7 @@ describe('Antigravity CLI format (installed by apra-fleet as an agy SessionStart
   test('falls back to workspacePaths, and its no-scope warnings name no client', () => {
     const text = steps(buildOutput({ workspacePaths: [dirs.plain] }, cleanEnv(), {}, 'agy'))[0].systemMessage.systemMessage;
     assert.match(text, /E-SELF-NOT-A-REPO/);
-    assert.match(text, /open the agent CLI inside the repository/);
+    assert.match(text, /open the agent CLI in a repository/);
     assert.doesNotMatch(text, /claude/i);
   });
 
@@ -504,7 +570,11 @@ describe('server instructions (sent by apra-fleet to every interactive session)'
   });
 });
 
-describe('interim copy hand-over', () => {
+// Pending until apra-fleet ships fleet-kb built in: these tests lay out the
+// folders that build is planned to install and check this copy's side of the
+// hand-over. They do not prove what apra-fleet installs, or that Claude Code
+// runs one copy or both.
+describe('interim copy hand-over (pending the apra-fleet side)', () => {
   function layBuiltin(home, { listed = true } = {}) {
     const dir = builtinPluginsDir(home);
     fs.mkdirSync(path.join(dir, 'fleet-kb', '.claude-plugin'), { recursive: true });
@@ -537,41 +607,29 @@ describe('interim copy hand-over', () => {
     assert.equal(builtinInstalled(home), false);
   });
 
-  test('only the interim copy, and only when the built-in one is installed, asks for its own removal', () => {
+  test('only the interim copy, and only when the built-in one is installed, says it can be removed', () => {
     const home = mkdir('home-notice');
     assert.equal(interimNotice(interimRoot(), home), undefined);
     const builtinRoot = layBuiltin(home);
     assert.equal(interimNotice(interimRoot(), home), INTERIM_NOTICE);
     assert.equal(interimNotice(builtinRoot, home), undefined);
-    assert.match(INTERIM_NOTICE, /claude plugin uninstall fleet-kb@apra$/);
+    assert.match(INTERIM_NOTICE, /apra-fleet's built-in fleet-kb is active; you can uninstall fleet-kb@apra/);
   });
 
-  test('the notice keeps the scope, is not dropped by the cap, and appears in the no-scope warning too', () => {
+  test('with the built-in copy installed, the interim copy prints only the notice; the built-in copy prints the scope and no rules', () => {
     const home = mkdir('home-output');
-    layBuiltin(home);
-    const withScope = contextOf(buildOutput({ cwd: dirs.repo }, cleanEnv(), { pluginRoot: interimRoot(), home }));
-    assert.ok(withScope.includes(INTERIM_NOTICE));
-    assert.match(withScope, /^KB scope for this session: example\.invalid\/acme\/widgets/m);
-    const capped = renderContext({ kind: 'repo', folder: '/r', repository: 'h/o/r' }, { notice: INTERIM_NOTICE, cap: 1200 });
-    assert.ok(capped.includes(INTERIM_NOTICE));
-    const warn = contextOf(buildOutput({ cwd: dirs.plain }, cleanEnv(), { pluginRoot: interimRoot(), home }));
-    assert.ok(warn.includes(INTERIM_NOTICE));
-    const builtin = contextOf(buildOutput({ cwd: dirs.repo }, cleanEnv(), { pluginRoot: path.join(builtinPluginsDir(home), 'fleet-kb'), home }));
-    assert.ok(!builtin.includes(INTERIM_NOTICE));
-  });
-
-  test('once apra-fleet sends the rules as server instructions, the hook says the scope but never the rules', () => {
-    const home = mkdir('home-dedupe');
     const interimAlone = contextOf(buildOutput({ cwd: dirs.repo }, cleanEnv(), { pluginRoot: interimRoot(), home }));
-    assert.match(interimAlone, /^2\. Recall/m); // an older apra-fleet: the hook is the only source of the rules
+    assert.match(interimAlone, /^2\. Recall/m); // no built-in copy: the hook is the only source of the rules
     const builtinRoot = layBuiltin(home);
-    assert.equal(serverSendsRules(interimRoot(), home), true);
+    for (const cwd of [dirs.repo, dirs.plain]) {
+      assert.equal(contextOf(buildOutput({ cwd }, cleanEnv(), { pluginRoot: interimRoot(), home })), INTERIM_NOTICE);
+    }
     const builtinCache = path.join(tmp, 'claude', 'plugins', 'cache', 'apra-fleet-local', 'fleet-kb', '0.1.0');
-    assert.equal(serverSendsRules(builtinCache, mkdir('home-empty')), true);
-    for (const pluginRoot of [interimRoot(), builtinRoot]) {
+    for (const pluginRoot of [builtinRoot, builtinCache]) {
       const text = contextOf(buildOutput({ cwd: dirs.repo }, cleanEnv(), { pluginRoot, home }));
       assert.match(text, /^KB scope for this session: /m);
       assert.doesNotMatch(text, /^[1-6]\. /m);
+      assert.ok(!text.includes(INTERIM_NOTICE));
     }
   });
 
@@ -580,6 +638,6 @@ describe('interim copy hand-over', () => {
     layBuiltin(home);
     const r = runHook(JSON.stringify({ cwd: dirs.repo }), { env: cleanEnv({ HOME: home, USERPROFILE: home, CLAUDE_PLUGIN_ROOT: interimRoot() }) });
     assert.equal(r.status, 0);
-    assert.ok(contextOf(r.stdout).includes(INTERIM_NOTICE));
+    assert.equal(contextOf(r.stdout), INTERIM_NOTICE);
   });
 });
