@@ -369,3 +369,53 @@ describe('packaging', () => {
     assert.equal(hookMode({ APRA_FLEET_KB_RULES: 'OFF' }), 'off');
   });
 });
+
+// ---------------------------------------------------------------------------
+// The skill must serve every fleet build from 0.4.6 on without a change.
+// ---------------------------------------------------------------------------
+describe('skill (version-neutral)', () => {
+  const skill = fs.readFileSync(path.join(PLUGIN, 'skills', 'kb', 'SKILL.md'), 'utf8');
+
+  // The reason words of E-KB-HTTP-AUTH: four from fleet 0.4.6, three added later
+  // (KbHttpAuthReason in src/services/knowledge/http-provider.ts).
+  const AUTH_REASONS = ['missing', 'expired', 'unreadable', 'rejected', 'policy-deny', 'member-not-allowed', 'live-secret-failed'];
+
+  function authReasonRows() {
+    const section = skill.split('### E-KB-HTTP-AUTH reasons')[1];
+    assert.ok(section, 'the skill has an E-KB-HTTP-AUTH reasons section');
+    const table = section.split('\n## ')[0];
+    return table.split('\n')
+      .map((line) => line.match(/^\| \d+ \| `([a-z-]+)` \| (.*) \| (.*) \|$/))
+      .filter(Boolean)
+      .map(([, reason, meaning, fix]) => ({ reason, meaning, fix }));
+  }
+
+  test('the E-KB-HTTP-AUTH table lists exactly the seven reasons, each with a meaning and a fix', () => {
+    const rows = authReasonRows();
+    assert.deepEqual(rows.map((r) => r.reason).sort(), [...AUTH_REASONS].sort());
+    for (const r of rows) {
+      assert.ok(r.meaning.trim().length > 10, `${r.reason} has a meaning`);
+      assert.ok(r.fix.trim().length > 10, `${r.reason} has a fix`);
+    }
+  });
+
+  test('auth fixes use only commands valid on every build that raises the reason', () => {
+    const fixes = authReasonRows().map((r) => r.fix).join('\n');
+    // `--persist -y` is accepted by 0.4.6 and by later builds (where persistent is the default).
+    assert.match(fixes, /apra-fleet secret --set NAME --persist -y/);
+    assert.doesNotMatch(fixes, /--persist:false/);
+  });
+
+  test('the skill keeps 0.4.6 as the minimum and never keys advice on a later version number', () => {
+    assert.match(skill, /Requires apra-fleet 0\.4\.6 or later/);
+    assert.doesNotMatch(skill, /0\.4\.(?:[7-9]|\d\d)|0\.(?:[5-9]|\d\d)\.\d/);
+  });
+
+  test('later-build features are conditioned on what the session can observe', () => {
+    assert.match(skill, /`apra-fleet kb-setup --help`/);
+    assert.match(skill, /on fleet builds\s+that have it, `provision_kb_auth`/);
+    assert.match(skill, /`kb_capabilities` reports a `semantic` field/);
+    assert.match(skill, /`E-KB-OFF` \| Member sessions only/);
+    assert.match(skill, /Never put a secret, token, credential or personal data in a `kb_query`/);
+  });
+});

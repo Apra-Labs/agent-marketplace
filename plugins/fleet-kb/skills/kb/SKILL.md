@@ -1,6 +1,6 @@
 ---
 name: kb
-description: "How to use apra-fleet's knowledge bank (the mcp__apra-fleet__kb_* tools) well in an interactive session: when to kb_query, kb_query versus kb_session_prime, how to write a good kb_capture and what never to capture, what to do when an entry is wrong, and what each kb_* error means (E-SELF-NOT-A-REPO, E-SELF-NO-REMOTE, E-KB-HTTP-AUTH, E-KB-HTTP-UNREACHABLE, E-KB-HTTP-UNSUPPORTED, E-NO-BASIS, E-BASIS-MISSING-FILES and others). Also explains kb_setup and KB scope. Use when the user asks about the knowledge bank, KB recall or capture, a kb_* tool fails, or before capturing an entry."
+description: "How to use apra-fleet's knowledge bank (the mcp__apra-fleet__kb_* tools) well in an interactive session: when to kb_query, kb_query versus kb_session_prime, how to write a good kb_capture and what never to capture, what to do when an entry is wrong, and what each kb_* error means (E-SELF-NOT-A-REPO, E-SELF-NO-REMOTE, E-KB-HTTP-AUTH and its reasons, E-KB-HTTP-UNREACHABLE, E-KB-HTTP-UNSUPPORTED, E-KB-OFF, E-NO-BASIS, E-BASIS-MISSING-FILES and others). Also explains KB setup and KB scope. Use when the user asks about the knowledge bank, KB recall or capture, a kb_* tool fails, or before capturing an entry."
 ---
 
 # Using the apra-fleet knowledge bank
@@ -15,6 +15,11 @@ KB procedure, that procedure wins.
 `apra-fleet v0.4.6_<build>`. If the tool is missing, or the version is below 0.4.6, stop: tell the
 user to install or upgrade apra-fleet
 (https://github.com/Apra-Labs/apra-fleet/blob/main/docs/install.md) and do not work around it.
+
+Everything below holds on every apra-fleet build from 0.4.6 on. Where newer builds add something,
+this guide says how to recognise it (an error code or reason, a field in a tool's answer, a command
+that exists), never a version number. When a fleet error message ends with a `Remediation:`
+sentence, that sentence is written for the installed build: relay it as it is.
 
 ## Scope: which KB a call uses
 
@@ -50,11 +55,19 @@ Never "fix" a scope error by running `git init` or adding a remote. Tell the use
 6. Narrow by file or symbol with `files` (repo-relative paths; a folder matches files under it)
    or `symbols`. A remote provider may not support these filters: then the call fails with
    `E-KB-HTTP-UNSUPPORTED` and nothing is read; repeat without the filter.
-7. `kb_context {files}` says which of the given files have a fresh, stale or missing summary
+7. Query wording: use the names the code uses (functions, files, error codes). Plain-language
+   wording also ranks well only when `kb_capabilities` (where this session has it) answers
+   `semantic: true`; if the field is absent or false, the KB ranks by keywords. Either way it is
+   one query with limit 5.
+8. Never put a secret, token, credential or personal data in a `kb_query` (or any kb_* argument):
+   query text can be written to the fleet server's log and sent to a remote KB provider.
+9. `kb_context {files}` says which of the given files have a fresh, stale or missing summary
    (default tiers CONFIRMED and INFERRED). Useful before re-reading large files, not for recall.
-8. `kb_session_prime` takes no task text, so it cannot rank by what you are doing; prefer
-   `kb_query` for recall. On apra-fleet 0.4.6, do not pass `hint_symbols` to it: that makes it
-   ask the code-intelligence provider about every symbol and wait for it.
+10. `kb_session_prime` takes no task text, so it cannot rank by what you are doing; prefer
+    `kb_query` for recall. Call it without `hint_symbols` unless this repository already has a
+    ready code index (`code_status` reports readiness `ready`); never start or wait for indexing
+    in order to prime. If its answer carries an `embedding_warning`, that is information only (a
+    local search model is not ready yet): carry on.
 
 ## Capture: rarely, and only what will help the next developer
 
@@ -106,10 +119,16 @@ files, or reword the entry to get it admitted.
    instead.
 4. Never flag an entry only because it is incomplete.
 5. Never call `kb_promote`: trust is raised by review, not by the session that wrote or used the
-   entry. Leave `kb_demote`, `kb_invalidate {ids}`, `kb_resolve_contradiction`, `kb_import` and
-   `kb_setup` to the user.
+   entry.
 
-## Errors on apra-fleet 0.4.6
+## Leave to the user
+
+Never call these yourself, even when an error message suggests them: `kb_promote`, `kb_demote`,
+`kb_invalidate {ids}`, `kb_resolve_contradiction`, `kb_import`, `kb_setup`, and, on fleet builds
+that have it, `provision_kb_auth`. Never run `apra-fleet kb-setup` or any `apra-fleet secret`
+command either: tell the user the command to run in their own terminal.
+
+## Errors
 
 Fleet's messages end with a `Remediation:` sentence. Relay it; do not try to work around it.
 
@@ -122,28 +141,63 @@ Fleet's messages end with a `Remediation:` sentence. Relay it; do not try to wor
 | 5 | `E-NO-BASIS` | The capture cites no `source_files` | Cite the files that show the claim, or do not capture |
 | 6 | `E-BASIS-MISSING-FILES` | A cited file does not resolve (locally: not in the work tree; a remote provider may also need it committed and pushed) | Fix the paths if wrong; if the commit is not pushed, tell the user. Never push yourself |
 | 7 | `E-PATH-TRAVERSAL` | A file list has an absolute path or `..` | Use repo-relative paths |
-| 8 | `E-KB-HTTP-AUTH` | The remote KB rejected or could not get its token. The message names the reason (`missing`, `expired`, `unreadable`, `rejected`) and the fleet secret, never the value | Tell the user to refresh the token in their own terminal (the remediation names the command, for example `apra-fleet secret --set <NAME> --persist -y`). Never ask for, read or handle a token |
-| 9 | `E-KB-HTTP-UNREACHABLE` | The remote KB did not answer: connection failure, a timeout (default 5,000 ms of silence), a 5xx on a read, or a 429 rate limit (then it names Retry-After) | Retry once later; nothing was read or written. A slow server looks unreachable: the user can raise `request_timeout_ms` (up to 120000) with kb_setup. Continue without the KB |
+| 8 | `E-KB-HTTP-AUTH` | The remote KB's token was not accepted or could not be obtained. Nothing was written | See the reason table below. Never ask for, read or handle a token |
+| 9 | `E-KB-HTTP-UNREACHABLE` | The remote KB did not answer: connection failure, a timeout (default 5,000 ms of silence), a 5xx on a read, or a 429 rate limit (then it names Retry-After) | Retry once later; nothing was read or written. A slow server looks unreachable: the user can raise the KB request timeout (up to 120000 ms) in their KB setup. Continue without the KB |
 | 10 | `E-KB-HTTP-SERVER-ERROR` | A write got a 5xx; whether it was stored is unknown | `kb_query` for it before repeating the capture |
 | 11 | `E-KB-HTTP-UNSUPPORTED` | The remote provider does not serve this route or filter (for example feedback, a files/symbols filter, invalidate by id) | Do without it; for feedback, tell the user the id and correction |
 | 12 | `E-KB-HTTP-PROJECT-MISMATCH` | The remote KB serves a different project | Tell the user; their KB setup points at the wrong server |
 | 13 | `E-MEMBER-VIEW-READ-ONLY` | `kb_feedback` in a member session | Tell the user the id and correction |
+| 14 | `E-KB-OFF` | Member sessions only, on fleet builds that have it: the member runs a sprint dispatched with the knowledge bank off. Nothing was read or changed | Do the task without the KB; do not retry kb_* in this session |
 
-## kb_setup (describe it; never run it)
+### E-KB-HTTP-AUTH reasons
 
-`kb_setup` is the user's job, done once per machine. Explain it when asked; do not call it.
+The message names the reason and the fleet secret the token comes from (`NAME` below), never the
+token. Which reasons appear depends on the build; the fix is the same on every build that raises
+it. All commands are for the user to run in their own terminal.
 
-1. It writes one machine-wide setting in the fleet data folder (`~/.apra-fleet/data/knowledge/`
-   by default): every repository, session and fleet member on that install uses it.
-2. `provider`: `sqlite` (the default, a local KB per repository) or `http` with `remote` (the
-   URL of a remote KB provider speaking memory-contract v1; use https for any non-local host).
-3. `token`: either a literal (stored encrypted) or exactly `{{secret.NAME}}`, a reference to a
-   fleet secret that is read on every request, so a refreshed secret takes effect at once. The
-   user creates the secret in their own terminal (`apra-fleet secret --set NAME --persist -y`);
-   the agent never sees or types it.
+| # | Reason | Meaning | Fix (the user runs it) |
+|---|---|---|---|
+| 1 | `missing` | The fleet secret named in the KB setup does not exist | `apra-fleet secret --set NAME --persist -y`; the next KB call uses it, no restart |
+| 2 | `expired` | The secret's time-to-live has passed | `apra-fleet secret --set NAME --persist -y` with a fresh token |
+| 3 | `unreadable` | The secret exists but could not be read | `apra-fleet secret --set NAME --persist -y` again |
+| 4 | `rejected` | The KB server answered 401 to the token (for a secret, also on one retry) | A secret: set a fresh value as above (a live secret: see `live-secret-failed`). A literal token stored in the KB setup: run KB setup again with a valid token (see below) |
+| 5 | `policy-deny` | The secret's network policy is deny, so fleet never sends it | `apra-fleet secret --update NAME --allow` |
+| 6 | `member-not-allowed` | Member sessions only: the secret is not shared with this member | `apra-fleet secret --update NAME --members <list>` naming the member |
+| 7 | `live-secret-failed` | On builds with live secrets: the script that mints the token failed, or is waiting out a retry backoff | Run that live secret's script by hand on the fleet host and fix what it reports (for example log in again); registering it again with `apra-fleet secret --live NAME ...` also clears the backoff |
+
+If the remediation instead says the secret is renewed from the orchestrator (a remote member's
+own install), report the error to whoever runs the orchestrator; setting it by hand there is not
+the fix.
+
+## KB setup (describe it; never run it)
+
+Setting up the KB is the user's job, done once per machine. Explain it when asked; never run a
+setup command or tool yourself. The setting is machine-wide, in the fleet data folder
+(`~/.apra-fleet/data/knowledge/` by default): every repository, session and fleet member on that
+install uses it.
+
+1. **Which route.** Ask the user to run `apra-fleet kb-setup --help` in their terminal. If it
+   prints `Usage: apra-fleet kb-setup ...` and succeeds, prefer that command:
+   `apra-fleet kb-setup --remote <url> --token-ref <NAME>` points the install at a remote KB
+   whose token comes from fleet secret `NAME`, checks it with one KB call and installs no git
+   hook; `--check` only reports whether the current setup matches. If the command is unknown,
+   the route is the `kb_setup` tool, which the user asks for in a session of their own.
+2. `kb_setup` settings: `provider` is `sqlite` (the default, a local KB per repository) or `http`
+   with `remote` (the URL of a remote KB provider speaking memory-contract v1; use https for any
+   non-local host). Run as a tool it also installs a fleet post-commit hook and a merge driver in
+   the repository it was run from.
+3. Token: either a literal (stored encrypted) or exactly `{{secret.NAME}}`, a reference to a fleet
+   secret read on every request, so a refreshed secret takes effect at once. The user creates the
+   secret in their own terminal (`apra-fleet secret --set NAME --persist -y`); the agent never
+   sees or types it. On fleet builds that have live secrets (`apra-fleet secret --live` appears in
+   `apra-fleet secret` usage), `NAME` can instead be a script that mints a fresh token on demand,
+   which suits short-lived tokens. A secret whose network policy is deny cannot serve the KB.
 4. `request_timeout_ms` (1000-120000, default 5000): how long a silent server is waited for.
 5. `tool_profile`: `full` (every kb_* tool), `developer` (prime, query, context, capture,
    feedback) or `custom`. Also settable with `apra-fleet kb profile`. A usability setting, not a
    security boundary.
-6. Run as a tool, it also installs a fleet post-commit hook and a merge driver in the repository it
-   was run from.
+6. Local semantic search: only when `kb_capabilities` reports a `semantic` field does the local
+   KB have an embedding model, and only then does `kb_setup` take `embedding_model` (`"none"`
+   turns semantic search off). A remote KB provider ranks on its own.
+7. Fleet members get their KB token from the orchestrator; on builds that have it,
+   `provision_kb_auth` does that. It is the user's (or orchestrator's) tool, never this session's.

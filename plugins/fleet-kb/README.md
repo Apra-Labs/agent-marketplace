@@ -16,7 +16,7 @@ out by failing. This plugin adds:
       never call `kb_promote`.
 2. **A skill, `/fleet-kb:kb`.** The detail behind the rules: how scope works, `kb_query` versus
    `kb_session_prime`, how to write a good capture and what never to capture, what each kb_*
-   error means on apra-fleet 0.4.6, and what `kb_setup` does (it only describes it; it never runs
+   error and auth reason means, and how KB setup works (it only describes it; it never runs
    it). It checks the apra-fleet version first.
 
 Nothing is captured automatically. The plugin never calls a kb_* tool itself.
@@ -25,6 +25,8 @@ Nothing is captured automatically. The plugin never calls a kb_* tool itself.
 
 1. **apra-fleet 0.4.6 or later** ([install](https://github.com/Apra-Labs/apra-fleet/blob/main/docs/install.md)),
    installed on this machine with Claude Code connected to it (the `apra-fleet` MCP server).
+   The same plugin version works on later apra-fleet builds: the skill recognises newer behaviour
+   by error codes, reasons and capability fields, never by version number.
 2. **Node.js 18 or later** on PATH as `node` (the hook is a Node script with no dependencies).
 3. git on PATH.
 
@@ -37,7 +39,7 @@ Nothing is captured automatically. The plugin never calls a kb_* tool itself.
 
 ## How the scope line is worked out
 
-The hook reproduces apra-fleet 0.4.6's rule for an interactive session
+The hook reproduces apra-fleet's rule (unchanged since 0.4.6) for an interactive session
 (`src/services/knowledge/kb-self.ts` and `normaliseRepositoryRemote` in
 `src/services/knowledge/repository-header.ts`), using the folder the session was opened in
 (`CLAUDE_PROJECT_DIR`, else the hook's `cwd`):
