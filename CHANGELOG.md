@@ -2,6 +2,7 @@
 
 One line per plugin release, newest first.
 
+- fleet-kb 0.1.0 - first release: SessionStart hook (startup, resume, clear, compact) that states the session's apra-fleet KB scope using fleet 0.4.6's own scope rule, or warns that kb_* will fail in this folder, plus versioned KB usage rules (capped at 2,200 characters, opt-out with FLEET_KB_HOOK=off or scope-only); `/fleet-kb:kb` skill with capture guidance and the 0.4.6 error codes. No network calls, no token handling. Requires apra-fleet 0.4.6+ and Node.js 18+.
 - password-gen 0.1.0 - first release: cross-platform generator (Windows/macOS/Linux) that never prints the password unless --echo; clipboard with auto-clear, OSC 52 over SSH.
 - stop-agents 0.1.0 - first release: stops Claude Code background agents with one command (`/stop-agents:stop` in Claude, or `stop-agents` from any terminal via `/stop-agents:install-cli`); bash, cmd and PowerShell versions; skips its own session and interactive sessions; no stop without confirmation or `-y`.
 - github 0.1.1 (fix) - token handling: `GITHUB_API_URL` now applies only to env identities or the identity's own host (ignored with a warning otherwise, so a gh-cli or App token cannot be sent elsewhere); Actions logs are redacted and saved under `~/.cache/apra-github/logs/` (owner-only) instead of `.github-logs/` in the current directory; regression test that the App JWT is redacted as soon as it is minted.
