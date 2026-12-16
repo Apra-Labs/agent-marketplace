@@ -42,8 +42,12 @@ not only Claude Code:
    from `serverInstructions()` in `hooks/session-start.mjs`, the same source as this hook's rules.
 2. Because the session already has the rules, apra-fleet's copy of the hook prints the scope
    line and no rules. When this marketplace copy finds apra-fleet's copy installed
-   (`~/.apra-fleet/claude-plugins/fleet-kb`), it prints only one line, "apra-fleet's built-in
-   fleet-kb is active; you can uninstall fleet-kb@apra", and no scope or rules.
+   (`~/.apra-fleet/claude-plugins/fleet-kb`) and enabled (`fleet-kb@apra-fleet-local` set to
+   `true` in `enabledPlugins` of Claude Code's user `settings.json`), it prints only one line,
+   "apra-fleet's built-in fleet-kb is active; you can uninstall fleet-kb@apra", and no scope or
+   rules. When that copy's files are there but it is not enabled, or the settings cannot be
+   read, this copy prints the scope line and no rules, since that apra-fleet build already sends
+   them.
 3. `apra-fleet install` also installs this skill for every provider as `fleet-kb`
    (`<config>/skills/fleet-kb`), with only the frontmatter name changed. In Claude Code it does so
    only when this plugin could not be installed.
@@ -57,7 +61,9 @@ not only Claude Code:
    installed on this machine with Claude Code connected to it (the `apra-fleet` MCP server).
    The note's header says so. While the fleet server runs it records its version in
    `<fleet data folder>/server.json` (every apra-fleet from 0.4.4 on); if that names a version
-   below 0.4.6, the hook adds one line saying so and no rules.
+   below 0.4.6 and its recorded process is still running, the hook adds one line saying so,
+   with no scope line and no rules. A `server.json` left behind by a server that is no longer
+   running is ignored.
    The same plugin version works on later apra-fleet builds: the skill recognises newer behaviour
    by error codes, reasons and capability fields, never by version number.
 2. **Node.js 18 or later** on PATH as `node` (the hook is a Node script with no dependencies).
@@ -122,8 +128,9 @@ local policy in `CLAUDE.md` (who to ask, which repositories are accepted, data r
 
 1. **No network.** The hook makes no network call and does not contact the fleet server or any KB
    provider. It runs two git commands (`rev-parse --show-toplevel`, `remote get-url origin`), each
-   with a 1.5 s timeout, checks that the fleet data folder exists and reads the fleet server's
-   `server.json` there for its version.
+   with a 1.5 s timeout, checks that the fleet data folder exists, reads the fleet server's
+   `server.json` there for its version and checks that its recorded process runs, and reads
+   `enabledPlugins` from Claude Code's user `settings.json` (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
 2. **No tokens.** It never reads the fleet KB config, the secret store or any credential file, and
    never prints a raw remote URL: only the normalised `host/path`, which carries no credentials.
 3. **Never blocks.** On any failure (git missing or slow, bad input, no fleet on this machine) it

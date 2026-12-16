@@ -32,7 +32,8 @@ sentence, that sentence is written for the installed build: relay it as it is.
 Skip this section in any other client, and in Claude Code when this skill is not `/fleet-kb:kb`.
 Pending until apra-fleet ships fleet-kb built in. This skill's folder is `${CLAUDE_SKILL_DIR}`.
 If that folder is not inside `~/.apra-fleet/claude-plugins/`, has no `apra-fleet-local` folder in
-its path, and `~/.apra-fleet/claude-plugins/fleet-kb/` exists, tell the user once: apra-fleet's
+its path, `~/.apra-fleet/claude-plugins/fleet-kb/` exists, and the user's Claude Code settings
+enable `fleet-kb@apra-fleet-local` (`enabledPlugins`), tell the user once: apra-fleet's
 built-in fleet-kb is active; you can uninstall fleet-kb@apra (`claude plugin uninstall
 fleet-kb@apra` in their terminal). The session-start note says the same. Never run it yourself.
 
@@ -48,7 +49,8 @@ No kb_* tool takes a repository or path argument. Passing `repo`, `repo_path` or
    repository without `origin` fails with `E-SELF-NO-REMOTE`. A parent folder that is itself
    inside a repository is scoped, without any error, to that outer repository.
 3. `cd` inside the session does not change the scope. One session serves one repository; to work
-   on several, open one session per repository (in Claude Code, `claude agents` shows them side by side).
+   on several, open one session per repository (in Claude Code, `claude agents` manages your
+   sessions from one view).
 4. Over a remote HTTP KB provider, fleet sends the repository as its normalised origin
    (`host/path`, no credentials), plus the current commit and branch. Reads are usually limited to
    that repository by the provider.

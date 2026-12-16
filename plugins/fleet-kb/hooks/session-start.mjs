@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 // SessionStart hook of the fleet-kb plugin. Node >= 18, no dependencies.
 //
-// Prints one hook JSON object whose additionalContext tells the session
-//   1. its apra-fleet KB scope, resolved the way apra-fleet 0.4.6 resolves an
-//      interactive (FULL) session's scope, or that kb_* calls will fail here;
-//   2. short, versioned KB usage rules;
+// Prints at most one hook JSON object. Its additionalContext is one of:
+//   1. the session's apra-fleet KB scope, resolved the way apra-fleet 0.4.6
+//      resolves an interactive (FULL) session's scope, or that kb_* calls will
+//      fail here; then short, versioned KB usage rules when kb_* calls can work;
+//   2. one line saying the running apra-fleet is older than 0.4.6, so no scope
+//      line and no rules (the version gate);
+//   3. one line saying apra-fleet's built-in copy is active and this one can go.
 // It prints nothing in a non-interactive session (claude -p, the Agent SDK),
 // which is how apra-fleet dispatches work, unless FLEET_KB_HEADLESS=on.
 //
@@ -12,13 +15,16 @@
 // to ship in both places, and the hook tells the copies apart by where it runs
 // from. Those apra-fleet builds would send the rules to every interactive
 // session as MCP server instructions, generated from serverInstructions() below,
-// so the built-in copy prints the scope only. When the built-in copy is found,
-// this marketplace copy prints only a one-line notice that it can be removed.
+// so the built-in copy prints the scope only. When the built-in copy is found and
+// enabled in Claude Code's user settings, this marketplace copy prints only the
+// notice (3); when its files are there but it is not enabled, the scope only.
 //
-// It makes no network call, reads no fleet config or secret, and never prints a
-// raw remote URL (only the normalised `host/path`, which carries no credentials).
-// It always exits 0: on any failure it prints nothing, so it can never block or
-// slow a session by more than two short git calls.
+// It makes no network call, reads no fleet config or secret (only the fleet
+// server's server.json and the enabledPlugins of Claude Code's settings.json),
+// and never prints a raw remote URL (only the normalised `host/path`, which
+// carries no credentials). It always exits 0 and prints nothing on any failure.
+// It waits at most 2 s for stdin and runs at most two git calls of 1.5 s each,
+// under the 10 s hook timeout.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -348,17 +354,31 @@ function below(a, b) {
   return false;
 }
 
+/** True when `pid` is a running process. EPERM means it runs under another user. */
+export function pidAlive(pid) {
+  // 0 and negative pids signal process groups, never one server.
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 /**
  * The version of the running apra-fleet server when it is below 0.4.6, else
- * undefined. Every apra-fleet server from 0.4.4 on records its version in
- * <data dir>/server.json while it runs (src/index.ts). Absent or unreadable:
- * undefined, and the header's "needs apra-fleet 0.4.6+" is the only check.
+ * undefined. Every apra-fleet server from 0.4.4 on records its pid and version
+ * in <data dir>/server.json while it runs (src/index.ts). A crash leaves the
+ * file behind, so it counts only while its pid runs. Absent, unreadable or
+ * stale: undefined, and the header's "needs apra-fleet 0.4.6+" is the only check.
  */
 export function fleetTooOld(dataDir) {
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8'))?.version;
-    const v = parseFleetVersion(raw);
-    return v && below(v, MIN_FLEET_VERSION) ? String(raw) : undefined;
+    const info = JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8'));
+    if (!pidAlive(info?.pid)) return undefined;
+    const v = parseFleetVersion(info.version);
+    return v && below(v, MIN_FLEET_VERSION) ? String(info.version) : undefined;
   } catch {
     return undefined;
   }
@@ -368,6 +388,7 @@ export function fleetTooOld(dataDir) {
 // apra-fleet-local under <home>/.apra-fleet/claude-plugins (always the home
 // folder: apra-fleet has no override for it).
 export const BUILTIN_MARKETPLACE = 'apra-fleet-local';
+export const BUILTIN_ID = `fleet-kb@${BUILTIN_MARKETPLACE}`;
 export const INTERIM_ID = 'fleet-kb@apra';
 export const INTERIM_NOTICE = "[fleet-kb] Tell the user once: apra-fleet's built-in fleet-kb is active; you can uninstall " +
   INTERIM_ID + ' (claude plugin uninstall ' + INTERIM_ID + ').';
@@ -401,9 +422,40 @@ export function builtinInstalled(home = os.homedir()) {
   }
 }
 
-/** The interim-copy line, or undefined when this is the built-in copy or there is none. */
-export function interimNotice(pluginRoot, home = os.homedir()) {
-  return !isBuiltinCopy(pluginRoot, home) && builtinInstalled(home) ? INTERIM_NOTICE : undefined;
+/** Claude Code's user settings: $CLAUDE_CONFIG_DIR/settings.json, else <home>/.claude/settings.json. */
+export function claudeSettingsFile(env = process.env, home = os.homedir()) {
+  return path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'settings.json');
+}
+
+/**
+ * True only when Claude Code's user settings enable the built-in copy
+ * (enabledPlugins, where apra-fleet installs it). Missing or unreadable: false.
+ */
+export function builtinEnabled(env = process.env, home = os.homedir()) {
+  try {
+    const settings = JSON.parse(fs.readFileSync(claudeSettingsFile(env, home), 'utf8'));
+    const enabled = settings?.enabledPlugins;
+    return !!enabled && typeof enabled === 'object' && Object.hasOwn(enabled, BUILTIN_ID) && enabled[BUILTIN_ID] === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when the apra-fleet build installed here sends the rules as MCP server
+ * instructions: only such a build lays out the built-in copy, enabled or not.
+ */
+export function serverSendsRules(pluginRoot, home = os.homedir()) {
+  return isBuiltinCopy(pluginRoot, home) || builtinInstalled(home);
+}
+
+/**
+ * The interim-copy line, or undefined when this is the built-in copy, or the
+ * built-in copy is not installed and enabled (then this copy says the scope).
+ */
+export function interimNotice(pluginRoot, home = os.homedir(), env = process.env) {
+  return !isBuiltinCopy(pluginRoot, home) && builtinInstalled(home) && builtinEnabled(env, home)
+    ? INTERIM_NOTICE : undefined;
 }
 
 const OWN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -413,7 +465,9 @@ const OWN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
  * a few local file checks; `deps` (git, gitPath, pluginRoot, home) replace them in tests.
  * `format` 'agy': run by apra-fleet as an Antigravity CLI SessionStart hook
  * (input `cwd`, output `injectSteps`). apra-fleet installs it only on builds
- * that send the rules as server instructions, so it says the scope only.
+ * that send the rules as server instructions, so it says the scope only, and
+ * skips the headless check (CLAUDE_CODE_ENTRYPOINT is Claude Code's) and the
+ * version gate (such a build is past 0.4.6).
  */
 export function buildOutput(input, env = process.env, deps = {}, format = 'claude') {
   const mode = hookMode(env);
@@ -430,16 +484,14 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
     return context ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: context } }] }) : '';
   }
 
-  // CLAUDE_PROJECT_DIR is the folder the session was opened in, which is what
-  // Claude Code offers fleet as its MCP root; the hook's cwd can drift after a cd.
   if (skipHeadless(env)) return '';
   const say = (context) => (context
     ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } })
     : '');
   const pluginRoot = deps.pluginRoot || env.CLAUDE_PLUGIN_ROOT || OWN_ROOT;
   const home = deps.home || os.homedir();
-  // apra-fleet's own copy is installed: it says the scope; this copy only says it can go.
-  const notice = interimNotice(pluginRoot, home);
+  // apra-fleet's own copy is installed and enabled: it says the scope; this copy only says it can go.
+  const notice = interimNotice(pluginRoot, home, env);
   if (notice) return say(notice);
   const old = fleetTooOld(dataDir);
   if (old) {
@@ -451,8 +503,8 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
   const dir = env.CLAUDE_PROJECT_DIR || (typeof input?.cwd === 'string' ? input.cwd : '') || process.cwd();
   const gitPath = deps.gitPath !== undefined ? deps.gitPath : findGit(env);
   const git = deps.git || ((folder, args, opts) => runGit(gitPath, folder, args, opts));
-  // apra-fleet's own copy: that build sends the rules as server instructions.
-  const effective = mode === 'full' && isBuiltinCopy(pluginRoot, home) ? 'scope-only' : mode;
+  // The server already sends the rules: say only the scope, never the rules twice.
+  const effective = mode === 'full' && serverSendsRules(pluginRoot, home) ? 'scope-only' : mode;
   return say(renderContext(resolveScope(dir, git), { mode: effective }));
 }
 
