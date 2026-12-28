@@ -17,8 +17,8 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   normaliseRepositoryRemote, resolveScope, renderContext, buildOutput, runGit, findGit, hookMode,
-  isBuiltinCopy, builtinInstalled, interimNotice, builtinPluginsDir, builtinEnabled, claudeSettingsFile, serverSendsRules,
-  kbRules, serverInstructions, SERVER_INSTRUCTIONS_MAX, skipHeadless, parseFleetVersion, fleetTooOld, pidAlive, readStdin,
+  isBuiltinCopy, builtinInstalled, interimNotice, builtinPluginsDir, builtinEnabled, claudeSettingsFile, serverSendsRules, kbConfigured,
+  kbRules, serverInstructions, SERVER_INSTRUCTIONS_MAX, skipHeadless, mayHoldRepository, parseFleetVersion, fleetTooOld, pidAlive, readStdin,
   PLUGIN_VERSION, RULES_VERSION, MAX_CHARS, INTERIM_NOTICE, STDIN_TIMEOUT_MS, BUILTIN_ID,
 } from '../hooks/session-start.mjs';
 
@@ -29,7 +29,8 @@ const FAKE_SECRET = 'NOT_A_REAL_KEY';
 const GIT = findGit();
 
 let tmp;
-let dataDir;
+let dataDir; // has a KB config
+let noKbData; // a fleet install where nobody set up a KB
 let fakeHome;
 const dirs = {};
 
@@ -43,6 +44,11 @@ function mkdir(...parts) {
   fs.mkdirSync(p, { recursive: true });
   return p;
 }
+function withKbConfig(dir) {
+  fs.mkdirSync(path.join(dir, 'knowledge'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'knowledge', 'config.json'), '{}');
+  return dir;
+}
 const realGit = (folder, args, opts) => runGit(GIT, folder, args, opts);
 
 // An environment with no inherited session state: the test itself may run inside Claude Code.
@@ -50,7 +56,7 @@ const realGit = (folder, args, opts) => runGit(GIT, folder, args, opts);
 function cleanEnv(extra = {}) {
   const env = { ...process.env, APRA_FLEET_DATA_DIR: dataDir, HOME: fakeHome, USERPROFILE: fakeHome, ...extra };
   for (const k of ['CLAUDE_PROJECT_DIR', 'FLEET_KB_HOOK', 'APRA_FLEET_KB_RULES', 'CLAUDE_CODE_ENTRYPOINT', 'FLEET_KB_HEADLESS',
-    'CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT']) {
+    'APRA_FLEET_DISPATCHED', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT']) {
     if (!(k in extra)) delete env[k];
   }
   return env;
@@ -77,7 +83,8 @@ before(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-kb-test-'));
   // The scope rule depends on no ancestor of tmp being a git repository.
   assert.equal(runGit(GIT, tmp, ['rev-parse', '--show-toplevel']).ok, false, `${tmp} must not be inside a git repository`);
-  dataDir = mkdir('fleet-data');
+  dataDir = withKbConfig(mkdir('fleet-data'));
+  noKbData = mkdir('fleet-data-no-kb');
   fakeHome = mkdir('home');
 
   dirs.plain = mkdir('plain');
@@ -267,6 +274,8 @@ describe('renderContext', () => {
   test('scope-only mode prints the header and scope line only', () => {
     const text = renderContext(repoScope, { mode: 'scope-only' });
     assert.equal(text.split('\n').length, 2);
+    assert.ok(text.startsWith(`[fleet-kb scope | plugin ${PLUGIN_VERSION} | needs apra-fleet 0.4.6+]`));
+    assert.doesNotMatch(text, /rules/); // it names no rules when none follow
     assert.match(text, /KB scope for this session/);
   });
 
@@ -493,6 +502,13 @@ describe('packaging', () => {
 describe('skill (version-neutral)', () => {
   const skill = fs.readFileSync(path.join(PLUGIN, 'skills', 'kb', 'SKILL.md'), 'utf8');
 
+  test('the description, which every session carries, stays one short sentence', () => {
+    const description = /^description: "(.*)"$/m.exec(skill)[1];
+    assert.ok(description.length <= 150, `${description.length} chars`);
+    assert.match(description, /knowledge bank/);
+    assert.match(description, /kb_\*/);
+  });
+
   // The reason words of E-KB-HTTP-AUTH: four from fleet 0.4.6, three added later
   // (KbHttpAuthReason in src/services/knowledge/http-provider.ts).
   const AUTH_REASONS = ['missing', 'expired', 'unreadable', 'rejected', 'policy-deny', 'member-not-allowed', 'live-secret-failed'];
@@ -557,12 +573,37 @@ describe('entry guard', () => {
 
 describe('Antigravity CLI format (installed by apra-fleet as an agy SessionStart hook)', () => {
   const steps = (out) => JSON.parse(out).injectSteps;
-  test('says the scope only, as an injectSteps system message, from the input cwd', () => {
+  test('says the scope and all six rules, as an injectSteps system message, from the input cwd', () => {
     const out = build({ cwd: dirs.repo, hookEventName: 'SessionStart' }, cleanEnv(), {}, 'agy');
+    assert.equal(steps(out).length, 1);
     const text = steps(out)[0].systemMessage.systemMessage;
     assert.match(text, /^KB scope for this session: example\.invalid\/acme\/widgets/m);
-    assert.doesNotMatch(text, /^[1-6]\. /m);
-    assert.doesNotMatch(text, /claude/i);
+    for (let n = 1; n <= 6; n++) assert.match(text, new RegExp(`^${n}\\. `, 'm'));
+    assert.doesNotMatch(text, /shortened/);
+    assert.ok(text.length <= MAX_CHARS, `${text.length} chars`);
+    // agy calls MCP tools by server and tool name; it has no mcp__ names.
+    assert.match(text.split('\n')[0], /MCP server apra-fleet, for example its tool kb_query/);
+    assert.doesNotMatch(text, /claude|mcp__|\/fleet-kb:/i);
+  });
+
+  test('the rules also come with the built-in copy and a server that sends them: agy does not show those to the model', () => {
+    const home = mkdir('home-agy-builtin');
+    const dir = builtinPluginsDir(home);
+    const data = withKbConfig(mkdir('fleet-data-agy-server'));
+    fs.writeFileSync(path.join(data, 'server.json'), JSON.stringify({ pid: process.pid, version: 'v0.4.7', sendsKbRules: true }));
+    const out = build({ cwd: dirs.repo }, cleanEnv({ APRA_FLEET_DATA_DIR: data }), { home, pluginRoot: path.join(dir, 'fleet-kb') }, 'agy');
+    assert.match(steps(out)[0].systemMessage.systemMessage, /^2\. Recall/m);
+  });
+
+  test('says the scope only when the rules are turned off', () => {
+    const data = withKbConfig(mkdir('fleet-data-agy-off'));
+    fs.writeFileSync(path.join(data, 'knowledge', 'usage-rules-off'), '');
+    for (const env of [cleanEnv({ APRA_FLEET_DATA_DIR: data }), cleanEnv({ FLEET_KB_HOOK: 'scope-only' })]) {
+      const text = steps(build({ cwd: dirs.repo }, env, {}, 'agy'))[0].systemMessage.systemMessage;
+      assert.match(text, /^\[fleet-kb scope /);
+      assert.match(text, /^KB scope for this session: /m);
+      assert.doesNotMatch(text, /^[1-6]\. /m);
+    }
   });
 
   test('falls back to workspacePaths, and its no-scope warnings name no client', () => {
@@ -577,8 +618,49 @@ describe('Antigravity CLI format (installed by apra-fleet as an agy SessionStart
     assert.equal(build({ cwd: dirs.repo }, cleanEnv({ APRA_FLEET_DATA_DIR: path.join(tmp, 'absent') }), {}, 'agy'), '');
   });
 
+  test('says nothing on an install with no KB config, unless scope-only asks for the line', () => {
+    const env = cleanEnv({ APRA_FLEET_DATA_DIR: noKbData });
+    for (const cwd of [dirs.repo, dirs.plain, dirs.noOrigin]) assert.equal(build({ cwd }, env, {}, 'agy'), '', cwd);
+    const asked = steps(build({ cwd: dirs.repo }, { ...env, FLEET_KB_HOOK: 'scope-only' }, {}, 'agy'));
+    assert.match(asked[0].systemMessage.systemMessage, /^KB scope for this session: /m);
+  });
+
+  test('a parent folder of repositories gets the repo_folder line, then the rules, when the server takes it', () => {
+    const data = withKbConfig(mkdir('fleet-data-agy-repo-folder'));
+    fs.writeFileSync(path.join(data, 'server.json'), JSON.stringify({ pid: process.pid, version: 'v0.4.7', kb_repo_folder: true }));
+    const cwd = parentOfRepos('agy-parent');
+    const say = (folder, extra = {}) => build({ cwd: folder }, cleanEnv({ APRA_FLEET_DATA_DIR: data, ...extra }), {}, 'agy');
+    const textOf = (out) => steps(out)[0].systemMessage.systemMessage;
+    const text = textOf(say(cwd));
+    assert.match(text, /pass repo_folder \(its folder\)[^\n]*\n1\. /);
+    for (let n = 1; n <= 6; n++) assert.equal(text.match(new RegExp(`^${n}\\. `, 'gm'))?.length, 1);
+    assert.doesNotMatch(text, /shortened/);
+    assert.ok(text.length <= MAX_CHARS, `${text.length} chars`);
+    // No repository below: the old line alone. Dispatched: nothing.
+    const empty = textOf(say(mkdir('agy-parent-empty')));
+    assert.match(empty, /skip them/);
+    assert.doesNotMatch(empty, /^1\. /m);
+    assert.equal(say(cwd, { APRA_FLEET_DISPATCHED: '1' }), '');
+    // Rules turned off, by the switch or by the file: the line alone.
+    const lineOnly = (out) => { assert.match(textOf(out), /pass repo_folder/); assert.equal(textOf(out).split('\n').length, 1); };
+    lineOnly(say(cwd, { FLEET_KB_HOOK: 'scope-only' }));
+    fs.writeFileSync(path.join(data, 'knowledge', 'usage-rules-off'), '');
+    lineOnly(say(cwd));
+  });
+
+  test('says nothing in a session apra-fleet dispatched, unless FLEET_KB_HEADLESS=on', () => {
+    const marked = { APRA_FLEET_DISPATCHED: '1' };
+    assert.equal(build({ cwd: dirs.repo }, cleanEnv(marked), {}, 'agy'), '');
+    assert.equal(build({ cwd: dirs.plain }, cleanEnv(marked), {}, 'agy'), ''); // no warning either
+    assert.equal(build({ cwd: dirs.repo }, cleanEnv({ ...marked, FLEET_KB_HOOK: 'scope-only' }), {}, 'agy'), '');
+    const forced = steps(build({ cwd: dirs.repo }, cleanEnv({ ...marked, FLEET_KB_HEADLESS: 'on' }), {}, 'agy'));
+    assert.match(forced[0].systemMessage.systemMessage, /^2\. Recall/m);
+    const r = spawnSync(process.execPath, [HOOK, '--format=agy'], { input: JSON.stringify({ cwd: dirs.repo }), env: cleanEnv(marked), cwd: tmp, encoding: 'utf8', timeout: 20000, windowsHide: true });
+    assert.deepEqual([r.status, r.stdout], [0, '']);
+  });
+
   test('skips the Claude Code headless check and the version gate (installed only on builds past 0.4.6)', () => {
-    const data = mkdir('fleet-data-agy-old');
+    const data = withKbConfig(mkdir('fleet-data-agy-old'));
     fs.writeFileSync(path.join(data, 'server.json'), JSON.stringify({ pid: process.pid, version: 'v0.4.5' }));
     const env = cleanEnv({ APRA_FLEET_DATA_DIR: data, CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' });
     assert.equal(build({ cwd: dirs.repo }, env), ''); // the claude format honours both
@@ -593,6 +675,86 @@ describe('Antigravity CLI format (installed by apra-fleet as an agy SessionStart
   });
 });
 
+// A folder in no repository, with a repository `depth` folders below it (a .git entry is what counts).
+function parentOfRepos(name, depth = 1) {
+  const dir = mkdir(name);
+  mkdir(name, 'notes');
+  mkdir(name, ...Array(depth - 1).fill('group'), 'widgets', '.git');
+  return dir;
+}
+
+describe('repo_folder: a session opened in a parent folder of repositories', () => {
+  const line = (cwd, info, env = {}) => {
+    const data = withKbConfig(fs.mkdtempSync(path.join(tmp, 'fleet-data-rf-')));
+    if (info) fs.writeFileSync(path.join(data, 'server.json'), JSON.stringify({ pid: process.pid, version: 'v0.4.7', ...info }));
+    return contextOf(build({ cwd }, cleanEnv({ APRA_FLEET_DATA_DIR: data, ...env })));
+  };
+  const takesIt = { kb_repo_folder: true };
+  const HINT = /To use a repository below it, pass repo_folder \(its folder\)/;
+
+  test('says to pass repo_folder, in one short line, also when scope-only', () => {
+    for (const [cwd, env] of [[parentOfRepos('rf-one')], [parentOfRepos('rf-two', 2)], [parentOfRepos('rf-scope'), { FLEET_KB_HOOK: 'scope-only' }]]) {
+      const text = line(cwd, takesIt, env);
+      assert.match(text, HINT);
+      assert.doesNotMatch(text, /skip them/);
+      assert.equal(text.split('\n').length, 1);
+      assert.ok(text.length < 200, `${text.length} chars`);
+    }
+  });
+
+  test('keeps the old line for a server that does not say so, or is not running', () => {
+    const cwd = parentOfRepos('rf-old');
+    for (const info of [undefined, {}, { kb_repo_folder: 'yes' }, { ...takesIt, pid: deadPid() }]) {
+      const text = line(cwd, info);
+      assert.doesNotMatch(text, /repo_folder/);
+      assert.match(text, /skip them, never git init\. For the KB, open Claude Code in a repository/);
+    }
+  });
+
+  test('keeps the old line when no repository is below, and the scope line inside one', () => {
+    const none = mkdir('rf-none');
+    mkdir('rf-none', 'a', 'b');
+    mkdir('rf-none', 'node_modules', '.git');
+    assert.match(line(none, takesIt), /skip them/);
+    assert.match(line(dirs.repo, takesIt), /^KB scope for this session: /m);
+    assert.doesNotMatch(line(dirs.repo, takesIt), /repo_folder/);
+  });
+
+  test('the search stops at its limits and then does not claim there is none', () => {
+    const wide = mkdir('rf-wide');
+    for (let i = 0; i < 4; i++) mkdir('rf-wide', `d${i}`);
+    assert.equal(mayHoldRepository(wide), false);
+    assert.equal(mayHoldRepository(wide, { maxFolders: 3, maxMs: 5000 }), true);
+    assert.equal(mayHoldRepository(wide, { maxFolders: 300, maxMs: -1 }), true);
+    assert.equal(mayHoldRepository(path.join(tmp, 'absent')), false);
+  });
+
+  test('slow reads of folders that hold only files stop at the time limit too', () => {
+    const slow = mkdir('rf-slow');
+    for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(mkdir('rf-slow', `d${i}`), 'file.txt'), '');
+    const real = fs.readdirSync;
+    const reads = [];
+    let took;
+    let text;
+    fs.readdirSync = (...args) => {
+      reads.push(Date.now());
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      return real(...args);
+    };
+    try {
+      const start = Date.now();
+      assert.equal(mayHoldRepository(slow), true); // 61 reads would take 3 s and find none
+      took = Date.now() - start;
+      assert.ok(reads.at(-1) - start <= 400, `last read began after ${reads.at(-1) - start} ms`);
+      text = line(slow, takesIt);
+    } finally {
+      fs.readdirSync = real;
+    }
+    assert.ok(took < 1500, `${took} ms`);
+    assert.match(text, HINT); // conditional wording: true with or without a repository below
+  });
+});
+
 describe('server instructions (sent by apra-fleet to every interactive session)', () => {
   test('stay under the cap with every rule, and name no client or plugin command', () => {
     const text = serverInstructions();
@@ -602,6 +764,7 @@ describe('server instructions (sent by apra-fleet to every interactive session)'
     assert.doesNotMatch(text, /shortened/);
     assert.doesNotMatch(text, /claude|codex|copilot|gemini|antigravity|opencode|mcp__|\/fleet-kb:/i);
     assert.match(text, /the fleet-kb skill/);
+    assert.match(text, /In a folder of repositories, pass repo_folder on each call/);
   });
 
   test('carry the same rules as the hook: only the instructions file and skill names differ', () => {
@@ -622,11 +785,10 @@ describe('server instructions (sent by apra-fleet to every interactive session)'
   });
 });
 
-// Pending until apra-fleet ships fleet-kb built in: these tests lay out the
-// folders that build is planned to install and check this copy's side of the
-// hand-over. They do not prove what apra-fleet installs, or that Claude Code
-// runs one copy or both.
-describe('interim copy hand-over (pending the apra-fleet side)', () => {
+// These tests lay out the folders apra-fleet installs and check what each copy
+// of the hook prints beside the other. They do not prove what apra-fleet
+// installs, or that Claude Code runs one copy or both.
+describe('marketplace copy beside the copy apra-fleet installs', () => {
   // Claude Code's user settings under `home`, as `claude plugin enable|disable` leave them.
   function setEnabled(home, value) {
     const file = claudeSettingsFile({}, home);
@@ -695,11 +857,59 @@ describe('interim copy hand-over (pending the apra-fleet side)', () => {
     }
   });
 
+  test('no KB config: the server sends no rules, so the built-in copy prints nothing and the marketplace copy prints them itself', () => {
+    const home = mkdir('home-no-kb');
+    const env = cleanEnv({ APRA_FLEET_DATA_DIR: noKbData });
+    assert.equal(kbConfigured(noKbData), false);
+    assert.equal(kbConfigured(dataDir), true);
+    const fullRules = (what) => assert.match(contextOf(build({ cwd: dirs.repo }, env, { pluginRoot: interimRoot(), home })), /^2\. Recall/m, what);
+    fullRules('marketplace copy alone');
+    const builtinRoot = layBuiltin(home);
+    const builtinCache = path.join(tmp, 'claude', 'plugins', 'cache', 'apra-fleet-local', 'fleet-kb', '0.1.0');
+    for (const pluginRoot of [builtinRoot, builtinCache]) {
+      for (const cwd of [dirs.repo, dirs.plain, dirs.noOrigin]) assert.equal(build({ cwd }, env, { pluginRoot, home }), '', cwd);
+      const asked = contextOf(build({ cwd: dirs.repo }, { ...env, FLEET_KB_HOOK: 'scope-only' }, { pluginRoot, home }));
+      assert.match(asked, /^KB scope for this session: /m);
+      assert.doesNotMatch(asked, /^[1-6]\. /m);
+    }
+    fullRules('built-in copy enabled');
+    setEnabled(home, false);
+    fullRules('built-in copy not enabled');
+  });
+
+  test('no built-in copy, but a running server that sends the rules: the marketplace copy says the scope only', () => {
+    const home = mkdir('home-server-only');
+    const data = withKbConfig(mkdir('fleet-data-server-only'));
+    const text = () => contextOf(build({ cwd: dirs.repo }, cleanEnv({ APRA_FLEET_DATA_DIR: data }), { pluginRoot: interimRoot(), home }));
+    const server = (info) => fs.writeFileSync(path.join(data, 'server.json'), JSON.stringify(info));
+    server({ pid: process.pid, version: 'v0.4.7', sendsKbRules: true });
+    assert.match(text(), /^KB scope for this session: /m);
+    assert.doesNotMatch(text(), /^[1-6]\. /m);
+    server({ pid: process.pid, version: 'v0.4.6' }); // a build that sends none
+    assert.match(text(), /^2\. Recall/m);
+    server({ pid: deadPid(), version: 'v0.4.7', sendsKbRules: true }); // left behind by a crash
+    assert.match(text(), /^2\. Recall/m);
+  });
+
+  test('knowledge/usage-rules-off: no copy prints the rules, with or without a KB config', () => {
+    const home = mkdir('home-rules-off');
+    const builtinRoot = path.join(builtinPluginsDir(home), 'fleet-kb');
+    for (const data of [withKbConfig(mkdir('fleet-data-off')), mkdir('fleet-data-off-no-kb')]) {
+      fs.mkdirSync(path.join(data, 'knowledge'), { recursive: true });
+      fs.writeFileSync(path.join(data, 'knowledge', 'usage-rules-off'), '');
+      const env = cleanEnv({ APRA_FLEET_DATA_DIR: data });
+      const text = contextOf(build({ cwd: dirs.repo }, env, { pluginRoot: interimRoot(), home }));
+      assert.match(text, /^KB scope for this session: /m);
+      assert.doesNotMatch(text, /^[1-6]\. /m);
+      assert.doesNotMatch(build({ cwd: dirs.repo }, env, { pluginRoot: builtinRoot, home }), /Recall/);
+    }
+  });
+
   test('built-in files present but not enabled: the interim copy says the scope, and no rules since the server sends them', () => {
     const home = mkdir('home-disabled');
     const builtinRoot = layBuiltin(home, { enabled: false });
     assert.equal(builtinEnabled(cleanEnv(), home), false);
-    assert.equal(serverSendsRules(interimRoot(), home), true);
+    assert.equal(serverSendsRules(interimRoot(), home, dataDir), true);
     const settingsCases = {
       disabled: () => setEnabled(home, false),
       'not listed': () => fs.writeFileSync(claudeSettingsFile({}, home), JSON.stringify({ enabledPlugins: {} })),

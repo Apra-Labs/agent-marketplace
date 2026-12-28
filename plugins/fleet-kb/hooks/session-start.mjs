@@ -10,21 +10,35 @@
 //   3. one line saying apra-fleet's built-in copy is active and this one can go.
 // It prints nothing in a non-interactive session (claude -p, the Agent SDK),
 // which is how apra-fleet dispatches work, unless FLEET_KB_HEADLESS=on.
+// The copy apra-fleet installs prints nothing on an install with no KB config.
+// Run with --format=agy (Antigravity CLI) it prints the scope and the rules, and
+// nothing in a session apra-fleet dispatched (DISPATCH_ENV below).
 //
 // The same files ship in the Apra Labs marketplace and in apra-fleet builds that
 // install this plugin themselves; the hook tells the copies apart by where it
-// runs from. Those apra-fleet builds send the rules to interactive sessions as
-// MCP server instructions, generated from serverInstructions() below, so the
-// built-in copy prints the scope only. When the built-in copy is found and
-// enabled in Claude Code's user settings, this marketplace copy prints only the
-// notice (3); when its files are there but it is not enabled, the scope only.
+// runs from. On an install with a KB config (<data dir>/knowledge/config.json),
+// those apra-fleet builds send the rules to interactive sessions as MCP server
+// instructions, generated from serverInstructions() below, so the built-in copy
+// prints the scope only. When the built-in copy is found and enabled in Claude
+// Code's user settings, the marketplace copy then prints only the notice (3);
+// when its files are there but it is not enabled, the scope only. Without a KB
+// config the server sends no rules, so the marketplace copy prints them itself.
+// A running server that sends the rules also says so in server.json
+// (sendsKbRules), for when the built-in copy was never laid out. While the file
+// <data dir>/knowledge/usage-rules-off exists, neither the server nor this hook
+// gives the rules.
 //
 // It makes no network call, reads no fleet config or secret (only the fleet
-// server's server.json and the enabledPlugins of Claude Code's settings.json),
+// server's server.json and the enabledPlugins of Claude Code's settings.json;
+// of the KB config and usage-rules-off it checks only that the file exists),
 // and never prints a raw remote URL (only the normalised `host/path`, which
 // carries no credentials). It always exits 0 and prints nothing on any failure.
+// In a folder that is no repository it may look for one, one or two folders below,
+// at most 300 folders, and starts no further read after 0.3 s. A single read that
+// hangs (a dead network drive) cannot be cut short: the client's hook timeout then
+// ends the hook, which has printed nothing (10 s in Claude Code, from hooks.json).
 // It waits at most 2 s for stdin and runs at most two git calls of 1.5 s each,
-// under the 10 s hook timeout.
+// under that timeout.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -210,10 +224,38 @@ export function resolveScope(dir, git) {
   return { kind: 'repo', folder, repository: normaliseRepositoryRemote(origin.out) };
 }
 
+export const REPO_SEARCH = { maxFolders: 300, maxMs: 300 };
+
+/**
+ * False only when no repository was found one or two folders below `dir`. True
+ * when one was, and also when the search hit a limit: then it is not known.
+ * The clock is checked before every read, so only one read can overrun it.
+ * Links are not followed (fleet refuses one that leaves the opened folder).
+ */
+export function mayHoldRepository(dir, { maxFolders, maxMs } = REPO_SEARCH) {
+  const deadline = Date.now() + maxMs;
+  const queue = [{ folder: dir, depth: 0 }];
+  let seen = 0;
+  for (let at = 0; at < queue.length; at++) {
+    if (Date.now() > deadline) return true;
+    const { folder, depth } = queue[at];
+    let entries;
+    try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === 'node_modules') continue;
+      if (++seen > maxFolders || Date.now() > deadline) return true;
+      const child = path.join(folder, entry.name);
+      if (fs.existsSync(path.join(child, '.git'))) return true;
+      if (depth === 0) queue.push({ folder: child, depth: 1 });
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
-const HEADER = `[fleet-kb rules v${RULES_VERSION} | plugin ${PLUGIN_VERSION} | needs apra-fleet 0.4.6+] apra-fleet knowledge bank (kb_* tools). Ignore this block if this session has no mcp__apra-fleet__kb_* tools.`;
+const header = (what, client) => `[${what} | plugin ${PLUGIN_VERSION} | needs apra-fleet 0.4.6+] apra-fleet knowledge bank (kb_* tools). ${client.tools}`;
 
 /**
  * The usage rules, shared by this hook and apra-fleet's MCP server instructions.
@@ -260,7 +302,7 @@ export const SERVER_INSTRUCTIONS_RULES = kbRules({
 });
 const SERVER_HEAD = [
   `[apra-fleet KB rules v${RULES_VERSION}] For the apra-fleet kb_* tools; ignore if this session has none.`,
-  'KB scope: the git repository (with origin) the session was opened in; cd does not change it. Elsewhere kb_* calls fail (E-SELF-NOT-A-REPO, E-SELF-NO-REMOTE): skip them; never git init or add a remote to fix that.',
+  'KB scope: the git repository (with origin) the session was opened in; cd does not change it. In a folder of repositories, pass repo_folder on each call. Else kb_* calls fail (E-SELF-*): skip; never git init or add a remote.',
 ];
 
 export function serverInstructions(cap = SERVER_INSTRUCTIONS_MAX) {
@@ -269,10 +311,20 @@ export function serverInstructions(cap = SERVER_INSTRUCTIONS_MAX) {
 
 const HOOK_RULES = kbRules();
 
-/** Who the scope lines tell the user to open, per client the hook runs in. */
+/**
+ * Per client the hook runs in: who the scope lines tell the user to open, how
+ * the session finds the kb_* tools (agy lists no MCP tool up front; it calls
+ * them by server and tool name), and the rules in words that fit it.
+ */
 export const CLIENTS = {
-  claude: { opener: 'Claude Code' },
-  agy: { opener: 'the agent CLI' },
+  claude: { opener: 'Claude Code', tools: 'Ignore this block if this session has no mcp__apra-fleet__kb_* tools.', rules: HOOK_RULES },
+  agy: {
+    opener: 'the agent CLI',
+    tools: 'Call them on the MCP server apra-fleet, for example its tool kb_query; ignore this block if there is no such server.',
+    rules: SERVER_INSTRUCTIONS_RULES,
+    // No other source gives them there; Claude Code has them from the server.
+    rulesWithRepoFolder: true,
+  },
 };
 
 export function scopeLines(scope, client = CLIENTS.claude) {
@@ -283,6 +335,7 @@ export function scopeLines(scope, client = CLIENTS.claude) {
         ? `KB scope for this session: ${scope.repository} (repository folder ${where(scope.folder)}). It is fixed for the session: cd does not change it.`
         : `KB scope for this session: the repository at ${where(scope.folder)}. Its origin is not a network remote, so a remote HTTP KB provider gets no repository identity for it; a local KB works. It is fixed for the session: cd does not change it.`];
     case 'not-a-repo':
+      if (scope.repoFolder) return ["[fleet-kb] KB scope: none, not a git repository. To use a repository below it, pass repo_folder (its folder) on the calls that take it; otherwise kb_* calls fail (E-SELF-NOT-A-REPO). Never git init."];
       return [`[fleet-kb] KB scope: none, not a git repository: kb_* calls fail (E-SELF-NOT-A-REPO); skip them, never git init. For the KB, open ${client.opener} in a repository.`];
     case 'no-remote':
       return [`KB scope: none. The repository at ${where(scope.folder)} has no origin remote, so every kb_* call in this session will fail with E-SELF-NO-REMOTE. Do not call kb_* tools, and do not add a remote to get past it. Code tools still work. If the user asks about the knowledge bank, tell them to open ${client.opener} inside a repository that has an origin remote.`];
@@ -295,16 +348,17 @@ export function scopeLines(scope, client = CLIENTS.claude) {
  * The additionalContext text, at most `cap` characters, or '' when there is
  * nothing worth saying. mode: 'full' (default) or 'scope-only'.
  */
-export function renderContext(scope, { mode = 'full', cap = MAX_CHARS, client } = {}) {
+export function renderContext(scope, { mode = 'full', cap = MAX_CHARS, client = CLIENTS.claude } = {}) {
   const scopePart = scopeLines(scope, client);
   if (scopePart.length === 0) return '';
-  // Outside a repository the one short line is all a session needs.
-  if (scope.kind === 'not-a-repo') return fit(scopePart.join('\n'), cap);
   // Rules are only useful when kb_* calls can succeed.
-  const rulesApply = scope.kind === 'repo' && mode !== 'scope-only';
-  const head = [HEADER, ...scopePart];
+  const usable = scope.kind === 'repo' || (!!scope.repoFolder && !!client.rulesWithRepoFolder);
+  const rulesApply = usable && mode !== 'scope-only';
+  // Outside a repository, without rules, the one short line is all a session needs.
+  if (scope.kind === 'not-a-repo' && !rulesApply) return fit(scopePart.join('\n'), cap);
+  const head = [header(rulesApply ? `fleet-kb rules v${RULES_VERSION}` : 'fleet-kb scope', client), ...scopePart];
   if (!rulesApply) return fit(head.join('\n'), cap);
-  return renderRules(head, HOOK_RULES, cap);
+  return renderRules(head, client.rules, cap);
 }
 
 // Last resort for an extreme folder path: cut at a line boundary under the cap.
@@ -327,6 +381,7 @@ export function hookMode(env) {
 }
 
 const ON = ['on', '1', 'true', 'yes'];
+const forcedHeadless = (env) => ON.includes(String(env.FLEET_KB_HEADLESS || '').trim().toLowerCase());
 
 /**
  * True in a non-interactive session: claude -p and the Agent SDK set
@@ -335,12 +390,33 @@ const ON = ['on', '1', 'true', 'yes'];
  * FLEET_KB_HEADLESS=on keeps the note in such sessions.
  */
 export function skipHeadless(env) {
-  if (ON.includes(String(env.FLEET_KB_HEADLESS || '').trim().toLowerCase())) return false;
+  if (forcedHeadless(env)) return false;
   return /^sdk-/i.test(String(env.CLAUDE_CODE_ENTRYPOINT || '').trim());
+}
+
+/** apra-fleet sets this to 1 for every agy process it starts; agy itself does not mark a non-interactive session. */
+export const DISPATCH_ENV = 'APRA_FLEET_DISPATCHED';
+
+/** True in an agy session that apra-fleet dispatched. FLEET_KB_HEADLESS=on keeps the note there too. */
+export function skipDispatched(env) {
+  return !forcedHeadless(env) && ON.includes(String(env[DISPATCH_ENV] || '').trim().toLowerCase());
 }
 
 function fleetDataDir(env) {
   return env.APRA_FLEET_DATA_DIR || path.join(os.homedir(), '.apra-fleet', 'data');
+}
+
+/**
+ * True when this install has a KB config: the check the apra-fleet server makes
+ * before it sends the rules (kbConfigPresent in src/services/knowledge/kb-config.ts).
+ */
+export function kbConfigured(dataDir) {
+  return fs.existsSync(path.join(dataDir, 'knowledge', 'config.json'));
+}
+
+/** True when the user turned the rules off for every client (the server checks the same file). */
+export function kbRulesOff(dataDir) {
+  return fs.existsSync(path.join(dataDir, 'knowledge', 'usage-rules-off'));
 }
 
 /** [major, minor, patch] of an apra-fleet version such as v0.4.6_abc123, or undefined. */
@@ -366,6 +442,32 @@ export function pidAlive(pid) {
   }
 }
 
+function readServerInfo(dataDir) {
+  return JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8'));
+}
+
+function runningServerSays(dataDir, key) {
+  try {
+    const info = readServerInfo(dataDir);
+    return info?.[key] === true && pidAlive(info.pid);
+  } catch {
+    return false;
+  }
+}
+
+/** True when the running apra-fleet server says it sends the rules. */
+export const runningServerSendsRules = (dataDir) => runningServerSays(dataDir, 'sendsKbRules');
+
+/**
+ * The scope the note names. In a folder that is no repository, `repoFolder` is
+ * set when the running server takes repo_folder and a repository may be below.
+ */
+function sessionScope(dir, git, dataDir) {
+  const scope = resolveScope(dir, git);
+  if (scope.kind !== 'not-a-repo' || !runningServerSays(dataDir, 'kb_repo_folder')) return scope;
+  return { ...scope, repoFolder: mayHoldRepository(dir) };
+}
+
 /**
  * The version of the running apra-fleet server when it is below 0.4.6, else
  * undefined. Every apra-fleet server from 0.4.4 on records its pid and version
@@ -375,7 +477,7 @@ export function pidAlive(pid) {
  */
 export function fleetTooOld(dataDir) {
   try {
-    const info = JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8'));
+    const info = readServerInfo(dataDir);
     if (!pidAlive(info?.pid)) return undefined;
     const v = parseFleetVersion(info.version);
     return v && below(v, MIN_FLEET_VERSION) ? String(info.version) : undefined;
@@ -442,11 +544,12 @@ export function builtinEnabled(env = process.env, home = os.homedir()) {
 }
 
 /**
- * True when the apra-fleet build installed here sends the rules as MCP server
- * instructions: only such a build lays out the built-in copy, enabled or not.
+ * True when the apra-fleet install here sends the rules as MCP server
+ * instructions: it has a KB config, and its build is one that sends them (only
+ * such a build lays out the built-in copy, enabled or not, or says so in server.json).
  */
-export function serverSendsRules(pluginRoot, home = os.homedir()) {
-  return isBuiltinCopy(pluginRoot, home) || builtinInstalled(home);
+export function serverSendsRules(pluginRoot, home, dataDir) {
+  return kbConfigured(dataDir) && (isBuiltinCopy(pluginRoot, home) || builtinInstalled(home) || runningServerSendsRules(dataDir));
 }
 
 /**
@@ -464,9 +567,10 @@ const OWN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
  * The hook's stdout for one invocation ('' for nothing). Pure apart from git and
  * a few local file checks; `deps` (git, gitPath, pluginRoot, home) replace them in tests.
  * `format` 'agy': run by apra-fleet as an Antigravity CLI SessionStart hook
- * (input `cwd`, output `injectSteps`). apra-fleet installs it only on builds
- * that send the rules as server instructions, so it says the scope only, and
- * skips the headless check (CLAUDE_CODE_ENTRYPOINT is Claude Code's) and the
+ * (input `cwd`, output `injectSteps`). agy does not show MCP server instructions
+ * to the model (it writes them to a file and gives a pointer), so there the hook
+ * gives the rules too, unless they are turned off. A session apra-fleet dispatched gets nothing
+ * (DISPATCH_ENV; CLAUDE_CODE_ENTRYPOINT is Claude Code's, so it is not read here). It skips the
  * version gate (such a build is past 0.4.6).
  */
 export function buildOutput(input, env = process.env, deps = {}, format = 'claude') {
@@ -475,12 +579,19 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
   // No fleet data dir on this machine: no local fleet server, so no kb_* scope.
   const dataDir = fleetDataDir(env);
   if (!fs.existsSync(dataDir)) return '';
+  const pluginRoot = deps.pluginRoot || env.CLAUDE_PLUGIN_ROOT || OWN_ROOT;
+  const home = deps.home || os.homedir();
+  // apra-fleet installs these two for everyone: nothing for someone who never
+  // set up a KB, unless they asked for the scope line (FLEET_KB_HOOK=scope-only).
+  const installedByFleet = format === 'agy' || isBuiltinCopy(pluginRoot, home);
+  if (installedByFleet && mode !== 'scope-only' && !kbConfigured(dataDir)) return '';
   if (format === 'agy') {
+    if (skipDispatched(env)) return '';
     const dir = (typeof input?.cwd === 'string' && input.cwd) ||
       (Array.isArray(input?.workspacePaths) && typeof input.workspacePaths[0] === 'string' && input.workspacePaths[0]) || process.cwd();
     const gitPath = deps.gitPath !== undefined ? deps.gitPath : findGit(env);
     const git = deps.git || ((folder, args, opts) => runGit(gitPath, folder, args, opts));
-    const context = renderContext(resolveScope(dir, git), { mode: 'scope-only', client: CLIENTS.agy });
+    const context = renderContext(sessionScope(dir, git, dataDir), { mode: mode === 'full' && kbRulesOff(dataDir) ? 'scope-only' : mode, client: CLIENTS.agy });
     return context ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: context } }] }) : '';
   }
 
@@ -488,10 +599,9 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
   const say = (context) => (context
     ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } })
     : '');
-  const pluginRoot = deps.pluginRoot || env.CLAUDE_PLUGIN_ROOT || OWN_ROOT;
-  const home = deps.home || os.homedir();
-  // apra-fleet's own copy is installed and enabled: it says the scope; this copy only says it can go.
-  const notice = interimNotice(pluginRoot, home, env);
+  const noRulesHere = kbRulesOff(dataDir) || serverSendsRules(pluginRoot, home, dataDir);
+  // apra-fleet's own copy is installed and enabled, and the rules are not this copy's to give: it only says it can go.
+  const notice = noRulesHere ? interimNotice(pluginRoot, home, env) : undefined;
   if (notice) return say(notice);
   const old = fleetTooOld(dataDir);
   if (old) {
@@ -503,9 +613,9 @@ export function buildOutput(input, env = process.env, deps = {}, format = 'claud
   const dir = env.CLAUDE_PROJECT_DIR || (typeof input?.cwd === 'string' ? input.cwd : '') || process.cwd();
   const gitPath = deps.gitPath !== undefined ? deps.gitPath : findGit(env);
   const git = deps.git || ((folder, args, opts) => runGit(gitPath, folder, args, opts));
-  // The server already sends the rules: say only the scope, never the rules twice.
-  const effective = mode === 'full' && serverSendsRules(pluginRoot, home) ? 'scope-only' : mode;
-  return say(renderContext(resolveScope(dir, git), { mode: effective }));
+  // The server already sends the rules, or the user turned them off: say only the scope.
+  const effective = mode === 'full' && noRulesHere ? 'scope-only' : mode;
+  return say(renderContext(sessionScope(dir, git, dataDir), { mode: effective }));
 }
 
 /**
