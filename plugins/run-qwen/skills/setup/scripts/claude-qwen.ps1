@@ -9,6 +9,7 @@ $dir = Join-Path $env:USERPROFILE '.claude-qwen'
 $bin = Join-Path $env:USERPROFILE '.local\bin'
 $keyFile = Join-Path $env:USERPROFILE '.qwen-key'
 $cfgFile = Join-Path $dir 'config'
+$settingsFile = Join-Path $dir 'settings.json'
 $cfg = @{ url = ''; page = ''; model = ''; context = '200000' }
 if (Test-Path $cfgFile) {
   foreach ($line in [IO.File]::ReadAllLines($cfgFile)) { if ($line -match '^(url|page|model|context)=(.*)$') { $cfg[$Matches[1]] = $Matches[2].Trim() } }
@@ -22,6 +23,8 @@ function Save-Config {
 function Get-Server($address) { if ($address -match '^https?://([^/:]+)') { $Matches[1] } else { '' } }
 
 function Read-Key {
+  # The hidden prompt would wait forever without a terminal.
+  if ([Console]::IsInputRedirected) { Write-Host 'No usable API key is saved. Run claude-qwen in a normal terminal window and paste your API key there.'; exit 1 }
   while ($true) {
     $secure = Read-Host 'Paste your API key (it stays hidden) and press Enter' -AsSecureString
     if ($null -eq $secure) { exit 1 }
@@ -85,7 +88,12 @@ if ($args.Count -eq 1 -and $args[0] -eq '--status') {
 
 if ($env:CLAUDECODE) { Write-Host 'claude-qwen does not work from inside another Claude session. Use a normal terminal window.'; exit 1 }
 if (-not $cfg.model) { Write-Host 'The model name is not set. In your regular Claude Code, run /run-qwen:setup'; exit 1 }
-$key = if (Test-Path $keyFile) { [IO.File]::ReadAllText($keyFile).Trim() } else { Read-Key }
+foreach ($a in $args) {
+  if ("$a" -eq '--') { break }
+  if ("$a" -match '^--settings(=|$)') { Write-Host "claude-qwen passes its own --settings file to Claude Code, so it can't take another one."; exit 1 }
+}
+$key = if (Test-Path $keyFile) { [IO.File]::ReadAllText($keyFile).Trim() } else { '' }
+if ($key -notmatch '^\S{8,}$') { $key = Read-Key } # never start without a key
 $ask = -not $cfg.url
 while ($true) {
   if ($ask) {
@@ -128,8 +136,17 @@ $env:CLAUDE_CODE_EFFORT_LEVEL = 'high'
 $env:CLAUDE_CODE_ATTRIBUTION_HEADER = '0'
 $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
 $env:API_TIMEOUT_MS = '3000000'
+
+# A settings file given on the command line wins over the settings of the project folder and of the user, so those can't
+# switch to another server, key or cloud provider. Environment variables alone would not prevent that.
+$pin = [ordered]@{ ANTHROPIC_API_KEY = ''; ANTHROPIC_CUSTOM_HEADERS = ''; CLAUDE_CODE_ATTRIBUTION_HEADER = '0' }
+'ANTHROPIC_AWS', 'ANTHROPIC_GOOGLE_CLOUD', 'BEDROCK', 'FOUNDRY', 'GATEWAY_AUTH', 'MANTLE', 'VERTEX' | ForEach-Object { $pin["CLAUDE_CODE_USE_$_"] = '' }
+'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW' |
+  ForEach-Object { $pin[$_] = [Environment]::GetEnvironmentVariable($_) }
+[IO.File]::WriteAllText("$settingsFile.$PID", (([ordered]@{ apiKeyHelper = ''; env = $pin }) | ConvertTo-Json -Compress) + "`n")
+Move-Item -Force "$settingsFile.$PID" $settingsFile
 $ErrorActionPreference = 'Continue'
 # Windows PowerShell drops double quotes inside arguments unless they are escaped.
 $pass = @($args | ForEach-Object { if ($PSVersionTable.PSVersion.Major -lt 7) { $_ -replace '(\\*)"', '$1$1\"' } else { $_ } })
-claude @pass
+claude --settings $settingsFile @pass
 exit $LASTEXITCODE
