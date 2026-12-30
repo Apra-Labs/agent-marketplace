@@ -1,0 +1,19 @@
+{
+  "name": "run-qwen",
+  "version": "0.1.0",
+  "description": "Runs Claude Code on your team's own Qwen (or other self-hosted) model server through an encrypted tunnel. Your regular Claude sets it up (/run-qwen:setup), then you run claude-qwen in any terminal. Claude never sees the key. Windows, macOS, Linux.",
+  "author": {
+    "name": "Apra Labs",
+    "url": "https://apralabs.com"
+  },
+  "homepage": "https://github.com/Apra-Labs/agent-marketplace/tree/main/plugins/run-qwen",
+  "license": "Apache-2.0",
+  "keywords": [
+    "qwen",
+    "self-hosted",
+    "local-models",
+    "tunnel",
+    "cli",
+    "windows"
+  ]
+}

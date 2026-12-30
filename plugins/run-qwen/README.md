@@ -1,0 +1,49 @@
+# run-qwen
+
+Runs Claude Code on your team's own Qwen (or other self-hosted) model server. Your regular Claude does the setup and installs a command called `claude-qwen`; after that you use the `claude-qwen` command in any terminal. Your normal `claude` command does not change.
+
+Needs `claude` on PATH. macOS and Linux also need `curl`. Works in Windows cmd, PowerShell and Git Bash, and in bash and zsh.
+
+## Get started
+
+1. In Claude Code:
+
+   ```
+   /plugin marketplace add Apra-Labs/agent-marketplace
+   /plugin install run-qwen@apra
+   ```
+
+2. Paste the setup line you got from the person who runs your server, for example:
+
+   ```
+   /run-qwen:setup page=https://tunnels.example.com/my-server model=my-model context=400000
+   ```
+
+3. Start your tunnel, open a normal terminal in your project folder and run `claude-qwen`. It asks for your key and the tunnel address once, and remembers them.
+
+If the tunnel closes, `claude-qwen` asks for the new address or port. `claude-qwen --status` shows the setup and tests the connection. After updating the plugin, run `/run-qwen:setup` again.
+
+## Your key
+
+- Claude never sees it: you type it into `claude-qwen` in your own terminal, and it is hidden. Don't paste it in chat.
+- It is stored in `~/.qwen-key`, outside the plugin.
+- It is sent only to the server you set up. `claude-qwen` asks before it uses a different one.
+- Only `https://` addresses are accepted, except on your own machine (`http://localhost`), for example at the end of an SSH tunnel.
+
+## For the person who runs the server
+
+The server must speak the Anthropic Messages API, answer `GET /v1/models`, and accept the key as `Authorization: Bearer`. Behind a proxy, don't add basic authentication: it uses the same header.
+
+Send your team one setup line, privately, with:
+
+| Setting | Meaning |
+|---|---|
+| `model` | The model name the server expects. Required. |
+| `page` | The web page where people start their tunnel. Optional. |
+| `context` | The server's context length in tokens (default 200000). Claude Code compacts at 80% of it. |
+
+Send each key separately, never in the setup line.
+
+## Tests
+
+`npm test` at the repo root runs `tests/run-qwen.test.mjs` against a fake server and a fake `claude`, in a temporary home folder. The PowerShell tests run on Windows only.
