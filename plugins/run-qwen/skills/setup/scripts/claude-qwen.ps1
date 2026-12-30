@@ -2,6 +2,7 @@
 #   claude-qwen [claude arguments]                                 start Claude Code on the server
 #   claude-qwen --status                                           show the setup and test the connection
 #   claude-qwen.ps1 --install [--add-path] [page=URL] [model=NAME] [context=TOKENS]
+#                   [tunnel=CLIENT:PORT] [rport_user=NAME] [secret=NAME]  start the tunnel automatically, through apra-fleet
 # Settings: ~/.claude-qwen/config   Key: ~/.qwen-key   Same files as claude-qwen.sh.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -10,17 +11,41 @@ $bin = Join-Path $env:USERPROFILE '.local\bin'
 $keyFile = Join-Path $env:USERPROFILE '.qwen-key'
 $cfgFile = Join-Path $dir 'config'
 $settingsFile = Join-Path $dir 'settings.json'
-$cfg = @{ url = ''; page = ''; model = ''; context = '200000' }
+$helper = Join-Path $env:USERPROFILE '.apra-fleet\workflows\claude-qwen-tunnel'
+$cfg = @{ url = ''; page = ''; model = ''; context = '200000'; tunnel = ''; rport_user = ''; secret = '' }
 if (Test-Path $cfgFile) {
-  foreach ($line in [IO.File]::ReadAllLines($cfgFile)) { if ($line -match '^(url|page|model|context)=(.*)$') { $cfg[$Matches[1]] = $Matches[2].Trim() } }
+  foreach ($line in [IO.File]::ReadAllLines($cfgFile)) { if ($line -match '^(url|page|model|context|tunnel|rport_user|secret)=(.*)$') { $cfg[$Matches[1]] = $Matches[2].Trim() } }
 }
 
 function Save-Config {
   New-Item -ItemType Directory -Force $dir | Out-Null
-  [IO.File]::WriteAllText($cfgFile, (('url', 'page', 'model', 'context' | ForEach-Object { "$_=$($cfg[$_])" }) -join "`n") + "`n")
+  [IO.File]::WriteAllText($cfgFile, (('url', 'page', 'model', 'context', 'tunnel', 'rport_user', 'secret' | ForEach-Object { "$_=$($cfg[$_])" }) -join "`n") + "`n")
 }
 
 function Get-Server($address) { if ($address -match '^https?://([^/:]+)') { $Matches[1] } else { '' } }
+
+function Get-Fleet {
+  $own = Join-Path $env:USERPROFILE '.apra-fleet\bin\apra-fleet.exe'
+  if (Test-Path $own) { return $own }
+  (Get-Command apra-fleet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+}
+
+# Starts the tunnel through apra-fleet and sets the address. Only an address on the server of the tunnel page counts.
+function Start-Tunnel {
+  if (-not ($cfg.tunnel -and $cfg.rport_user -and $cfg.page)) { return $false }
+  $fleet = Get-Fleet
+  if (-not $fleet -or -not (Test-Path (Join-Path $helper 'main.mjs'))) { Write-Host "The tunnel can't start by itself: apra-fleet is not installed, or /run-qwen:setup has to run again."; return $false }
+  Write-Host 'Starting your tunnel...'
+  $ErrorActionPreference = 'Continue' # its messages come on stderr
+  $new = ''
+  & $fleet workflow claude-qwen-tunnel 2>&1 | ForEach-Object {
+    if ("$_" -match '^TUNNEL (https://[A-Za-z0-9.-]+(:\d{2,5})?|http://127\.0\.0\.1:\d{2,5})$') { $new = $Matches[1] }
+    elseif ($_ -is [Management.Automation.ErrorRecord]) { Write-Host $_.Exception.Message }
+  }
+  if (-not $new -or (Get-Server $new) -ne (Get-Server $cfg.page)) { return $false }
+  $cfg.url = $new
+  return $true
+}
 
 function Read-Key {
   # The hidden prompt would wait forever without a terminal.
@@ -54,7 +79,7 @@ function Test-Server($key) {
 if ($args -contains '--install') {
   foreach ($a in $args) {
     if ($a -in '--install', '--add-path') { continue }
-    if ($a -notmatch '^(page=https://\S+|model=[\w./:-]+|context=\d{4,8})$') { Write-Host "Not a valid setting: $a"; exit 1 }
+    if ($a -notmatch '^(page=https://\S+|model=[\w./:-]+|context=\d{4,8}|tunnel=[A-Za-z0-9_.-]+:\d{2,5}|rport_user=[A-Za-z0-9_.@+-]+|secret=[A-Za-z_][A-Za-z0-9_]*)$') { Write-Host "Not a valid setting: $a"; exit 1 }
     $name, $value = $a -split '=', 2
     $cfg[$name] = $value
   }
@@ -71,6 +96,16 @@ if ($args -contains '--install') {
       Write-Host 'Added that folder to your PATH. Open a new terminal to use it.'
     } else { Write-Host 'NOT ON PATH: run the install again with --add-path to add that folder to your user PATH.' }
   }
+  if ($cfg.tunnel) {
+    if (-not (Get-Fleet)) { Write-Host 'APRA-FLEET NOT FOUND: the tunnel has to be started by hand.' }
+    elseif (-not ($cfg.rport_user -and $cfg.page)) { Write-Host 'TUNNEL NOT SET: to start it automatically, run the install again with rport_user=NAME and page=URL.' }
+    else {
+      New-Item -ItemType Directory -Force $helper | Out-Null
+      Copy-Item (Join-Path $PSScriptRoot 'claude-qwen-tunnel.mjs') (Join-Path $helper 'main.mjs') -Force
+      [IO.File]::WriteAllText((Join-Path $helper 'workflow.json'), '{"name":"claude-qwen-tunnel","entry":"main.mjs","description":"Starts the tunnel for claude-qwen"}' + "`n")
+      Write-Host "The tunnel starts automatically, with the RPort token saved in apra-fleet as $(if ($cfg.secret) { $cfg.secret } else { 'RPORT_API_TOKEN' })"
+    }
+  }
   if (-not $cfg.model) { Write-Host 'MODEL NOT SET: run the install again with model=NAME.' }
   exit 0
 }
@@ -80,6 +115,7 @@ if ($args.Count -eq 1 -and $args[0] -eq '--status') {
   Write-Host "server:  $(if ($cfg.url) { $cfg.url } else { 'not set' })"
   Write-Host "model:   $(if ($cfg.model) { $cfg.model } else { 'not set' }) (context $($cfg.context))"
   Write-Host "key:     $(if ($key) { 'saved' } else { 'not saved' })"
+  Write-Host "tunnel:  $(if ($cfg.tunnel -and $cfg.rport_user -and (Test-Path (Join-Path $helper 'main.mjs'))) { "starts automatically (RPort token: $(if ($cfg.secret) { $cfg.secret } else { 'RPORT_API_TOKEN' }))" } else { 'started by hand' })"
   if ($cfg.url -and $key) {
     $s = Test-Server $key
     $text = switch ($s) { 200 { 'ready' } 401 { 'key not accepted' } -2 { $tunnelLogin } 0 { 'no answer (tunnel closed, or your IP address changed)' } -1 { "can't be tested on this Windows version; claude-qwen itself still works" } { $_ -in 502, 503 } { 'the model server is restarting' } default { "unexpected answer: HTTP $s" } }
@@ -98,7 +134,9 @@ foreach ($a in $args) {
 $key = if (Test-Path $keyFile) { [IO.File]::ReadAllText($keyFile).Trim() } else { '' }
 if ($key -notmatch '^\S{8,}$') { $key = Read-Key } # never start without a key
 $ask = -not $cfg.url
+$auto = $true # one automatic start per run
 while ($true) {
+  if ($ask -and $auto) { $auto = $false; if (Start-Tunnel) { $ask = $false } }
   if ($ask) {
     $server = Get-Server $(if ($cfg.url) { $cfg.url } else { $cfg.page })
     Write-Host "`nStart your tunnel to the model server$(if ($cfg.page) { ":`n  $($cfg.page)" } else { '.' })"

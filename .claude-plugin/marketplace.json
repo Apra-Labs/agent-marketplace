@@ -103,7 +103,7 @@
       "name": "run-qwen",
       "source": "./plugins/run-qwen",
       "description": "Runs Claude Code on your team's own Qwen (or other self-hosted) model server through an encrypted tunnel. Your regular Claude sets it up (/run-qwen:setup), then you run claude-qwen in any terminal. Claude never sees the key. Windows, macOS, Linux.",
-      "version": "0.1.2",
+      "version": "0.2.0",
       "category": "productivity",
       "keywords": [
         "qwen",

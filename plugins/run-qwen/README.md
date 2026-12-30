@@ -21,7 +21,22 @@ Needs `claude` on PATH. macOS and Linux also need `curl`. Works in Windows cmd, 
 
 3. Start your tunnel, open a normal terminal in your project folder and run `claude-qwen`. It asks for your key and the tunnel address once, and remembers them.
 
-If the tunnel closes, `claude-qwen` asks for the new address or port. `claude-qwen --status` shows the setup and tests the connection. After updating the plugin, run `/run-qwen:setup` again.
+If the tunnel closes, quit and run `claude-qwen --continue` in the same folder: it asks for the new address or port, and your conversation goes on. (Plain `claude --resume` would use your normal Claude account.) `claude-qwen --status` shows the setup and tests the connection. After updating the plugin, run `/run-qwen:setup` again.
+
+## Start the tunnel automatically
+
+With [apra-fleet](https://github.com/Apra-Labs/apra-fleet) on your computer, `claude-qwen` starts your RPort tunnel itself when it is closed. No AI is involved.
+
+1. Your setup line needs `tunnel=`. Setup then asks for your RPort user name.
+2. Create an RPort token with read+write access, and save it once in your own terminal:
+
+   ```
+   apra-fleet secret --set RPORT_API_TOKEN --allow
+   ```
+
+Use exactly this name, so that it is the same for everyone. If your token already has another name, add `secret=THAT_NAME` to the setup line.
+
+The tunnel is open only to your own IP address, closes after 60 idle minutes and never stays open longer than 12 hours. An open tunnel of yours is used again. The token stays in apra-fleet. If anything is missing, `claude-qwen` says what, and asks for the address as before.
 
 ## Your key
 
@@ -41,6 +56,7 @@ Send your team one setup line, privately, with:
 |---|---|
 | `model` | The model name the server expects. Required. |
 | `page` | The web page where people start their tunnel. Optional. |
+| `tunnel` | The RPort client id and port of the model server, as `CLIENT:PORT`, to start tunnels automatically. Optional; needs `page` on the RPort server. |
 | `context` | The server's context length in tokens (default 200000). Claude Code compacts at 80% of it. |
 
 Send each key separately, never in the setup line.

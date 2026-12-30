@@ -3,14 +3,28 @@
 #   claude-qwen [claude arguments]                                 start Claude Code on the server
 #   claude-qwen --status                                           show the setup and test the connection
 #   claude-qwen.sh --install [--add-path] [page=URL] [model=NAME] [context=TOKENS]
+#                  [tunnel=CLIENT:PORT] [rport_user=NAME] [secret=NAME]   start the tunnel automatically, through apra-fleet
 # Settings: ~/.claude-qwen/config   Key: ~/.qwen-key   Same files as claude-qwen.ps1.
 dir="$HOME/.claude-qwen"; bin="$HOME/.local/bin"; key_file="$HOME/.qwen-key"; cfg="$dir/config"; settings="$dir/settings.json"
 say() { printf '%s\n' "$*" >&2; }
 get() { sed -n "s/^$1=//p" "$cfg" 2>/dev/null | tr -d '\r' | tail -1; }
 url=$(get url); page=$(get page); model=$(get model); context=$(get context); context=${context:-200000}
-save() { mkdir -p "$dir" && printf 'url=%s\npage=%s\nmodel=%s\ncontext=%s\n' "$url" "$page" "$model" "$context" > "$cfg"; }
+tunnel=$(get tunnel); rport_user=$(get rport_user); secret=$(get secret); helper="$HOME/.apra-fleet/workflows/claude-qwen-tunnel"
+save() { mkdir -p "$dir" && printf 'url=%s\npage=%s\nmodel=%s\ncontext=%s\ntunnel=%s\nrport_user=%s\nsecret=%s\n' "$url" "$page" "$model" "$context" "$tunnel" "$rport_user" "$secret" > "$cfg"; }
 server_of() { printf %s "$1" | sed -nE 's#^https?://([^/:]+).*#\1#p'; }
 matches() { printf %s "$1" | grep -Eq "$2"; }
+
+fleet() { if [ -x "$HOME/.apra-fleet/bin/apra-fleet" ]; then echo "$HOME/.apra-fleet/bin/apra-fleet"; else command -v apra-fleet; fi; }
+
+# Starts the tunnel through apra-fleet and sets url. Only an address on the server of the tunnel page counts.
+start_tunnel() {
+  [ -n "$tunnel" ] && [ -n "$rport_user" ] && [ -n "$page" ] || return 1
+  if ! fleet > /dev/null || [ ! -f "$helper/main.mjs" ]; then say "The tunnel can't start by itself: apra-fleet is not installed, or /run-qwen:setup has to run again."; return 1; fi
+  say "Starting your tunnel..."
+  new=$("$(fleet)" workflow claude-qwen-tunnel < /dev/null | tr -d '\r' | sed -nE 's#^TUNNEL (https?://[A-Za-z0-9.-]+(:[0-9]{2,5})?)$#\1#p' | tail -1)
+  [ -n "$new" ] && [ "$(server_of "$new")" = "$(server_of "$page")" ] || return 1
+  case "$new" in https://*|http://127.0.0.1:*) url=$new;; *) return 1;; esac
+}
 
 ask_key() {
   while :; do
@@ -31,8 +45,9 @@ if [ "$1" = --install ]; then
   shift; add_path=
   for a in "$@"; do
     if [ "$a" = --add-path ]; then add_path=1; continue; fi
-    matches "$a" '^(page=https://[^[:space:]]+|model=[A-Za-z0-9_./:-]+|context=[0-9]{4,8})$' || { say "Not a valid setting: $a"; exit 1; }
-    case "$a" in page=*) page=${a#*=};; model=*) model=${a#*=};; context=*) context=${a#*=};; esac
+    matches "$a" '^(page=https://[^[:space:]]+|model=[A-Za-z0-9_./:-]+|context=[0-9]{4,8}|tunnel=[A-Za-z0-9_.-]+:[0-9]{2,5}|rport_user=[A-Za-z0-9_.@+-]+|secret=[A-Za-z_][A-Za-z0-9_]*)$' || { say "Not a valid setting: $a"; exit 1; }
+    case "$a" in page=*) page=${a#*=};; model=*) model=${a#*=};; context=*) context=${a#*=};;
+      tunnel=*) tunnel=${a#*=};; rport_user=*) rport_user=${a#*=};; secret=*) secret=${a#*=};; esac
   done
   save && mkdir -p "$bin" && cp "$0" "$bin/claude-qwen" && chmod 755 "$bin/claude-qwen" || exit 1
   echo "Installed the claude-qwen command in $bin"
@@ -43,6 +58,15 @@ if [ "$1" = --install ]; then
       echo "Added that folder to your PATH in $rc. Open a new terminal to use it."
     else echo "NOT ON PATH: run the install again with --add-path to add that folder to your shell profile."; fi;;
   esac
+  if [ -n "$tunnel" ]; then
+    if ! fleet > /dev/null; then echo "APRA-FLEET NOT FOUND: the tunnel has to be started by hand."
+    elif [ -z "$rport_user" ] || [ -z "$page" ]; then echo "TUNNEL NOT SET: to start it automatically, run the install again with rport_user=NAME and page=URL."
+    else
+      mkdir -p "$helper" && cp "$(dirname "$0")/claude-qwen-tunnel.mjs" "$helper/main.mjs" &&
+        printf '{"name":"claude-qwen-tunnel","entry":"main.mjs","description":"Starts the tunnel for claude-qwen"}\n' > "$helper/workflow.json" || exit 1
+      echo "The tunnel starts automatically, with the RPort token saved in apra-fleet as ${secret:-RPORT_API_TOKEN}"
+    fi
+  fi
   [ -n "$model" ] || echo "MODEL NOT SET: run the install again with model=NAME."
   exit 0
 fi
@@ -52,6 +76,7 @@ if [ $# -eq 1 ] && [ "$1" = --status ]; then
   echo "server:  ${url:-not set}"
   echo "model:   ${model:-not set} (context $context)"
   if [ -n "$key" ]; then echo "key:     saved"; else echo "key:     not saved"; fi
+  if [ -n "$tunnel" ] && [ -n "$rport_user" ] && [ -f "$helper/main.mjs" ]; then echo "tunnel:  starts automatically (RPort token: ${secret:-RPORT_API_TOKEN})"; else echo "tunnel:  started by hand"; fi
   [ -n "$url" ] && [ -n "$key" ] || exit 1
   s=$(check)
   case "$s" in
@@ -71,7 +96,9 @@ for a in "$@"; do case "$a" in --) break;; --settings|--settings=*) say "claude-
 key=$(tr -d '[:space:]' 2>/dev/null < "$key_file")
 [ ${#key} -ge 8 ] || ask_key # never start without a key
 ask=; [ -n "$url" ] || ask=1
+auto=1 # one automatic start per run
 while :; do
+  if [ -n "$ask" ] && [ -n "$auto" ]; then auto=; if start_tunnel; then ask=; fi; fi
   if [ -n "$ask" ]; then
     server=$(server_of "${url:-$page}")
     say; if [ -n "$page" ]; then say "Start your tunnel to the model server:"; say "  $page"; else say "Start your tunnel to the model server."; fi
