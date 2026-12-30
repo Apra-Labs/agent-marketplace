@@ -79,26 +79,37 @@ async function outer() {
   const saved = (Array.isArray(list) ? list : list.credentials || []).find((s) => s.name === name);
   if (!saved) stop(`Your RPort token is not saved in apra-fleet under the name ${name}. Save it once, in your own terminal:\n  apra-fleet secret --set ${name} --allow`);
   if (saved.network_policy === 'deny') stop(`The secret ${name} is not allowed to be used on the network. If it is your RPort token, allow it:\n  apra-fleet secret --update ${name} --allow`);
-  const members = (await call('list_members', { format: 'json' })).members || [];
-  const allowed = String(saved.members || '*').split(',').map((s) => s.trim());
-  const local = await Promise.all(members.filter((m) => m.type === 'local' && (allowed.includes('*') || allowed.includes(m.name))).slice(0, 10)
-    .map(async (m) => ({ ...m, shell: (await call('member_detail', { member_id: m.id, format: 'json' })).shell })));
-  const member = local.find((m) => m.shell === 'gitbash') || local[0]; // PowerShell can take 20 seconds longer
-  if (!member) stop(`apra-fleet has no member on this computer that may use the secret ${name}. Add one with: apra-fleet register-member --help`);
-
   const own = /^apra-fleet(\.exe)?$/i.test(path.basename(process.execPath));
   const bin = (own ? process.execPath : path.join(os.homedir(), '.apra-fleet', 'bin', 'apra-fleet')).replace(/\\/g, '/');
   if (/["'$`]/.test(bin)) stop('The folder of apra-fleet has a character in its name that does not work here.');
   const run = `"${bin}" workflow claude-qwen-tunnel --inner "${page}" "${tunnel}" "${user}"`;
-  // The fleet server puts quotes around the secret itself. On Windows, a member without a named shell uses PowerShell.
-  const powershell = member.os === 'windows' && member.shell !== 'gitbash';
-  const command = powershell ? `$env:RPORT_TOKEN={{secret.${name}}}; & ${run}` : `RPORT_TOKEN={{secret.${name}}} ${run}`;
-  const r = await call('execute_command', { member_id: member.id, command, max_total_s: 60 });
-  const line = /^TUNNEL https?:\/\/\S+$/m.exec(r.stdout || '');
-  // Show only step 2's own messages: a raw shell error can repeat the command, with the token in it.
-  const said = String(r.stderr || '').split(/\r?\n/).filter((l) => l.startsWith(MARK)).map((l) => l.slice(MARK.length));
-  if (!line) stop(said.join('\n') || `apra-fleet could not run the tunnel helper (${/^[\w-]+$/.test(r.code || r.reason || '') ? r.code || r.reason : `exit ${Number(r.exitCode)}`}).`);
-  console.log(line[0]);
+  const start = async ({ id, powershell }) => {
+    // The fleet server puts quotes around the secret itself.
+    const command = powershell ? `$env:RPORT_TOKEN={{secret.${name}}}; & ${run}` : `RPORT_TOKEN={{secret.${name}}} ${run}`;
+    const r = await call('execute_command', { member_id: id, command, max_total_s: 45 });
+    const line = /^TUNNEL https?:\/\/\S+$/m.exec(r.stdout || '');
+    if (line) { console.log(line[0]); return true; }
+    // Show only step 2's own messages: a raw shell error can repeat the command, with the token in it.
+    const said = String(r.stderr || '').split(/\r?\n/).filter((l) => l.startsWith(MARK)).map((l) => l.slice(MARK.length));
+    if (said.length) stop(said.join('\n'));
+    return /^[\w-]+$/.test(r.code || r.reason || '') ? r.code || r.reason : `exit ${Number(r.exitCode)}`;
+  };
+
+  // Listing the members can take 15 seconds, so remember the one that worked.
+  const memory = path.join(os.homedir(), '.claude-qwen', 'member.json');
+  let known;
+  try { known = JSON.parse(fs.readFileSync(memory, 'utf8')); } catch { /* first time */ }
+  if (known?.id && await start(known) === true) return;
+  const members = (await call('list_members', { format: 'json' })).members || [];
+  const allowed = String(saved.members || '*').split(',').map((s) => s.trim());
+  const member = members.find((m) => m.type === 'local' && (allowed.includes('*') || allowed.includes(m.name)));
+  if (!member) stop(`apra-fleet has no member on this computer that may use the secret ${name}. Add one with: apra-fleet register-member --help`);
+  const { shell } = await call('member_detail', { member_id: member.id, format: 'json' });
+  // On Windows, a member without a named shell uses PowerShell.
+  const found = { id: member.id, powershell: member.os === 'windows' && shell !== 'gitbash' };
+  const result = await start(found);
+  if (result !== true) stop(`apra-fleet could not run the tunnel helper (${result}).`);
+  fs.writeFileSync(memory, JSON.stringify(found));
 }
 
 try {

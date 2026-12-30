@@ -213,9 +213,10 @@ for (const shell of Object.keys(SHELLS)) {
       export const connectFleet = async () => ({ mcpClient: { request: async (_, { name, arguments: a }) => {
         const text = (o) => ({ content: [{ type: 'text', text: JSON.stringify(o) }] });
         if (name === 'credential_store_list') return text(secrets.map(({ value, ...s }) => s));
-        if (name === 'list_members') return text({ members });
+        if (name === 'list_members') { fs.appendFileSync(${JSON.stringify(file('fleet.log'))}, 'list\\n'); return text({ members }); }
         if (name === 'member_detail') return text(${IS_WIN} && !ps ? { shell: 'gitbash' } : {});
         fs.appendFileSync(${JSON.stringify(file('fleet.log'))}, a.member_id + ' ' + a.command + '\\n');
+        if (!members.some((m) => m.id === a.member_id)) return { isError: true, structuredContent: { isError: true, exitCode: -1, reason: 'member_not_found', stdout: '', stderr: '' } };
         const command = a.command.replace(/\\{\\{secret\\.(\\w+)\\}\\}/g, (m, n) => secrets.find((s) => s.name === n)?.value.replace(/^.*$/, "'$&'") ?? m); // quoted, as the fleet server does
         if (secrets[0].broken) return { structuredContent: { exitCode: 1, stdout: '', stderr: 'not recognized: ' + command } };
         const r = ps ? spawnSync('powershell', ['-NoProfile', '-Command', command], { encoding: 'utf8' }) : spawnSync(${JSON.stringify(bashExe)}, ['-c', command], { encoding: 'utf8' });
@@ -244,7 +245,7 @@ for (const shell of Object.keys(SHELLS)) {
     assert.doesNotMatch(r.out, /Paste/);
     assert.deepEqual(rport.created, { remote: '127.0.0.1:30000', scheme: 'https', http_proxy: 'true', protocol: 'tcp', acl: '198.51.100.7/32', check_port: '1', 'idle-timeout-minutes': '60', 'auto-close': '12h' });
     const log = fs.readFileSync(file('fleet.log'), 'utf8');
-    assert.match(log, /^me .*\{\{secret\.RPORT_API_TOKEN\}\}/);
+    assert.match(log, /^list\nme .*\{\{secret\.RPORT_API_TOKEN\}\}/);
     assert.ok(!(r.out + log).includes(TOKEN));
     rport.calls = [];
     assert.equal((await run(shell, [])).code, 0);
@@ -262,6 +263,14 @@ for (const shell of Object.keys(SHELLS)) {
     r = await run(shell, []);
     assert.equal(r.code, 0, r.out);
     assert.equal(rport.created, null);
+    const listed = () => fs.readFileSync(file('fleet.log'), 'utf8').match(/^list$/gm).length;
+    assert.equal(listed(), 1, 'the member is remembered');
+    const memory = file('.claude-qwen', 'member.json');
+    fs.writeFileSync(memory, '{"id":"gone","powershell":false}'); useTunnel();
+    r = await run(shell, []);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(listed(), 2, 'and looked up again when it is gone');
+    assert.equal(JSON.parse(fs.readFileSync(memory, 'utf8')).id, 'me');
   });
 
   t('names the secret it expects, and falls back to asking', async () => {
