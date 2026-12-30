@@ -22,8 +22,10 @@ ask_key() {
   done
 }
 
-# Prints the HTTP status (000 = no answer). The key goes in through stdin, so it never shows in the process list.
-check() { printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -s -m 15 -K - -o /dev/null -w '%{http_code}' "$url/v1/models"; }
+# Prints the HTTP status (000 = no answer, tunnel-login = the tunnel itself wants a username and password). The key goes in through stdin, so it never shows in the process list.
+check() { printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -s -m 15 -K - -D - -o /dev/null -w '%{http_code}' "$url/v1/models" |
+  awk 'tolower($0) ~ /^www-authenticate: *basic/ { basic = 1 } { last = $0 } END { print (last == "401" && basic) ? "tunnel-login" : last }'; }
+tunnel_login="This tunnel has its own username and password, so your key can't reach the model server. Start a tunnel without them."
 
 if [ "$1" = --install ]; then
   shift; add_path=
@@ -55,6 +57,7 @@ if [ $# -eq 1 ] && [ "$1" = --status ]; then
   case "$s" in
     200) echo "connection: ready"; exit 0;;
     401) echo "connection: key not accepted";;
+    tunnel-login) echo "connection: $tunnel_login";;
     000) echo "connection: no answer (tunnel closed, or your IP address changed)";;
     502|503) echo "connection: the model server is restarting";;
     *) echo "connection: unexpected answer: HTTP $s";;
@@ -93,6 +96,7 @@ while :; do
   case "$(check)" in
     200) break;;
     401) say "Your key was not accepted. Check it, or ask for a new one."; ask_key;;
+    tunnel-login) say "$tunnel_login"; ask=1;;
     502|503) say "The tunnel works, but the model server is restarting. Try again in a few minutes."; exit 1;;
     *) say "No usable answer from $url. The tunnel may have closed, or your IP address may have changed."; ask=1;;
   esac

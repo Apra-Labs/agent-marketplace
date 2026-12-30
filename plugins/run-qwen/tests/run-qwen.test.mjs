@@ -15,12 +15,13 @@ const KEY = 'test-key-123456';
 const bashExe = !IS_WIN ? 'bash' : ([process.env.ProgramFiles, process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs')]
   .filter(Boolean).map((b) => path.join(b, 'Git', 'bin', 'bash.exe')).find((p) => fs.existsSync(p)) || 'bash');
 
-let tmp, home, bin, server, port, status, seen;
+let tmp, home, bin, server, port, status, seen, tunnelLogin;
 
 before(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude qwen '));
   server = http.createServer((q, r) => {
     seen.push(q.headers.authorization);
+    if (tunnelLogin) return r.writeHead(401, { 'WWW-Authenticate': 'Basic realm="restricted", charset="UTF-8"' }).end('unauthorized');
     r.writeHead(status || (q.headers.authorization === `Bearer ${KEY}` ? 200 : 401)).end('{}');
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
@@ -28,7 +29,7 @@ before(async () => {
 });
 after(() => { server.closeAllConnections?.(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 beforeEach(() => {
-  status = 0; seen = [];
+  status = 0; seen = []; tunnelLogin = false;
   home = fs.mkdtempSync(path.join(tmp, 'home '));
   bin = path.join(home, '.local', 'bin');
   fs.mkdirSync(bin, { recursive: true });
@@ -174,6 +175,19 @@ for (const shell of Object.keys(SHELLS)) {
     assert.equal(seen.length, 0);
     r = await run(shell, [], { input: `http://127.0.0.1:${port}\ny\n` });
     assert.equal(r.code, 0, r.out);
+  });
+
+  t('says when the tunnel itself wants a login, and keeps the key', async () => {
+    config({ url: `http://127.0.0.1:${port}` }); saveKey(); tunnelLogin = true;
+    let r = await run(shell, [], { input: 'nonsense\n' });
+    assert.notEqual(r.code, 0);
+    assert.match(r.out, /its own username and password/);
+    assert.match(r.out, /not a tunnel address/); // it asked for another address
+    assert.doesNotMatch(r.out, /not accepted|ANTHROPIC_AUTH_TOKEN=/);
+    assert.equal(fs.readFileSync(file('.qwen-key'), 'utf8'), KEY);
+    r = await run(shell, ['--status']);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /connection: .*its own username and password/);
   });
 
   t('stops when the model server is restarting', async () => {

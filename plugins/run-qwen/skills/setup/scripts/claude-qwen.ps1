@@ -34,7 +34,8 @@ function Read-Key {
   }
 }
 
-# 200 = ready, 0 = no answer, -1 = this Windows version can't test it
+# 200 = ready, 0 = no answer, -1 = this Windows version can't test it, -2 = the tunnel itself wants a username and password
+$tunnelLogin = "This tunnel has its own username and password, so your key can't reach the model server. Start a tunnel without them."
 function Test-Server($key) {
   try {
     $headers = @{}
@@ -43,7 +44,9 @@ function Test-Server($key) {
   } catch {
     # Some servers accept only TLS 1.3, which PowerShell can't use on Windows 10. Claude Code has its own TLS.
     if ("$($_.Exception.Status)" -eq 'SecureChannelFailure') { return -1 }
-    if ($_.Exception.Response) { return [int]$_.Exception.Response.StatusCode }
+    $response = $_.Exception.Response
+    if ($response -and [int]$response.StatusCode -eq 401 -and $response.Headers.ToString() -match '(?im)^www-authenticate: *basic') { return -2 }
+    if ($response) { return [int]$response.StatusCode }
     return 0
   }
 }
@@ -79,7 +82,7 @@ if ($args.Count -eq 1 -and $args[0] -eq '--status') {
   Write-Host "key:     $(if ($key) { 'saved' } else { 'not saved' })"
   if ($cfg.url -and $key) {
     $s = Test-Server $key
-    $text = switch ($s) { 200 { 'ready' } 401 { 'key not accepted' } 0 { 'no answer (tunnel closed, or your IP address changed)' } -1 { "can't be tested on this Windows version; claude-qwen itself still works" } { $_ -in 502, 503 } { 'the model server is restarting' } default { "unexpected answer: HTTP $s" } }
+    $text = switch ($s) { 200 { 'ready' } 401 { 'key not accepted' } -2 { $tunnelLogin } 0 { 'no answer (tunnel closed, or your IP address changed)' } -1 { "can't be tested on this Windows version; claude-qwen itself still works" } { $_ -in 502, 503 } { 'the model server is restarting' } default { "unexpected answer: HTTP $s" } }
     Write-Host "connection: $text"
     if ($s -in 200, -1) { exit 0 }
   }
@@ -118,6 +121,7 @@ while ($true) {
   $s = Test-Server $key
   if ($s -in 200, -1) { break }
   if ($s -eq 401) { Write-Host 'Your key was not accepted. Check it, or ask for a new one.'; $key = Read-Key; continue }
+  if ($s -eq -2) { Write-Host $tunnelLogin; $ask = $true; continue }
   if ($s -in 502, 503) { Write-Host 'The tunnel works, but the model server is restarting. Try again in a few minutes.'; exit 1 }
   Write-Host "No usable answer from $($cfg.url). The tunnel may have closed, or your IP address may have changed."
   $ask = $true

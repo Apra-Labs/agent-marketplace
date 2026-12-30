@@ -2,6 +2,7 @@
 
 One line per plugin release, newest first.
 
+- run-qwen 0.1.2 - when a tunnel has its own username and password, `claude-qwen` says so and asks for another tunnel, instead of saying the key was not accepted.
 - run-qwen 0.1.1 - `claude-qwen` never starts without a key, and settings in a project folder can no longer change the server, key or cloud provider it uses. It passes its own `--settings` file to Claude Code, so you can't add another. Run `/run-qwen:setup` again after updating.
 - run-qwen 0.1.0 - first release: `/run-qwen:setup` installs a `claude-qwen` command (cmd, PowerShell, Git Bash, bash, zsh) that runs Claude Code on a self-hosted model server; asks for the key in the user's own terminal, checks the connection first, accepts only https (or localhost), and asks before sending the key to a different server. No server details in the plugin.
 - fleet-kb 0.1.1 - works beside the copy apra-fleet installs itself: when the running apra-fleet sends the KB rules, this copy prints only the scope line, and only a note that it can be uninstalled when the built-in copy is enabled. In a folder that is no repository but may hold some, on an apra-fleet that supports it, the scope line says to pass `repo_folder`. The file `usage-rules-off` in the fleet data folder's `knowledge` folder turns the rules off. The skill gains a short `repo_folder` part, and its error table says which codes only a remote KB provider returns.

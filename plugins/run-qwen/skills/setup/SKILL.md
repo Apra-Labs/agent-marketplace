@@ -43,6 +43,7 @@ Run the same script with only `--status` in place of `--install` and the setting
 |---|---|
 | key: not saved | Run `claude-qwen` in a normal terminal and paste the key. |
 | key not accepted | Ask the person who runs the server for a new key, then run `claude-qwen` and paste it. |
+| the tunnel has its own username and password | Start a tunnel without them (in RPort: no login on the HTTP proxy), then run `claude-qwen` and enter its port number. The key itself may be fine. |
 | no answer | Start the tunnel again, then run `claude-qwen` and enter the new port number. |
 | the model server is restarting | Wait a few minutes. |
 | ready, but `claude-qwen` still fails | Use a normal terminal window, not one opened by Claude, and check that `claude` runs there. |
