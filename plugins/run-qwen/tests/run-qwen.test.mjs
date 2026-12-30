@@ -33,8 +33,8 @@ beforeEach(() => {
   bin = path.join(home, '.local', 'bin');
   fs.mkdirSync(bin, { recursive: true });
   const vars = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'];
-  fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env bash\n${vars.map((v) => `echo "${v}=[$${v}]"`).join('\n')}\nprintf 'ARG<%s>\\n' "$@"\n`, { mode: 0o755 });
-  if (IS_WIN) fs.writeFileSync(path.join(bin, 'claude.cmd'), `@echo off\r\n${vars.map((v) => `echo ${v}=[%${v}%]`).join('\r\n')}\r\necho ARGS %*\r\n`);
+  fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env bash\n${vars.map((v) => `echo "${v}=[$${v}]"`).join('\n')}\n[ "$1" = --settings ] && cat "$2"\nprintf 'ARG<%s>\\n' "$@"\n`, { mode: 0o755 });
+  if (IS_WIN) fs.writeFileSync(path.join(bin, 'claude.cmd'), `@echo off\r\n${vars.map((v) => `echo ${v}=[%${v}%]`).join('\r\n')}\r\nif "%1"=="--settings" type %2\r\necho ARGS %*\r\n`);
 });
 
 const SHELLS = {
@@ -115,6 +115,47 @@ for (const shell of Object.keys(SHELLS)) {
     r = await run(shell, []);
     assert.equal(r.code, 0, r.out);
     assert.doesNotMatch(r.out, /Paste/);
+  });
+
+  t('pins the server, key and provider in a settings file for Claude Code', async () => {
+    const key = 'test-"quoted"\\\\key'; // must survive as JSON
+    config({ url: `http://127.0.0.1:${port}` }); saveKey(key); status = 200;
+    const r = await run(shell, ['-p', 'say hi']);
+    assert.equal(r.code, 0, r.out);
+    const passed = JSON.parse(r.out.split(/\r?\n/).find((l) => l.startsWith('{')));
+    const saved = file('.claude-qwen', 'settings.json');
+    assert.deepEqual(passed, JSON.parse(fs.readFileSync(saved, 'utf8')));
+    assert.equal(passed.apiKeyHelper, '');
+    const off = ['ANTHROPIC_API_KEY', 'ANTHROPIC_CUSTOM_HEADERS', ...['ANTHROPIC_AWS', 'ANTHROPIC_GOOGLE_CLOUD', 'BEDROCK', 'FOUNDRY', 'GATEWAY_AUTH', 'MANTLE', 'VERTEX'].map((v) => `CLAUDE_CODE_USE_${v}`)];
+    assert.deepEqual(passed.env, {
+      ...Object.fromEntries(off.map((v) => [v, ''])),
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_AUTH_TOKEN: key,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'm1[1m]', ANTHROPIC_DEFAULT_SONNET_MODEL: 'm1[1m]', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'm1',
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '320000', CLAUDE_CODE_ATTRIBUTION_HEADER: '0',
+    });
+    assert.deepEqual(fs.readdirSync(file('.claude-qwen')).sort(), ['config', 'settings.json']);
+    if (!IS_WIN) assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
+  });
+
+  t('does not start without a usable key, even if the server accepts everything', async () => {
+    status = 200;
+    for (const bad of [null, '', '  \r\n', 'short']) {
+      config({ url: `http://127.0.0.1:${port}` }); if (bad !== null) saveKey(bad);
+      const r = await run(shell, ['-p', 'hi']);
+      assert.match(r.out, /paste your API key/i, `key ${JSON.stringify(bad)}, exit ${r.code}: ${r.out}`);
+      assert.equal(r.code, 1);
+      assert.doesNotMatch(r.out, /ANTHROPIC_AUTH_TOKEN=|No such file/);
+      assert.equal(seen.length, 0);
+    }
+  });
+
+  t('refuses a second --settings', async () => {
+    config({ url: `http://127.0.0.1:${port}` }); saveKey();
+    for (const args of [['--settings', 'x.json'], ['-p', 'hi', '--settings=x.json']]) {
+      const r = await run(shell, args);
+      assert.equal(r.code, 1);
+      assert.match(r.out, /own --settings file/);
+    }
   });
 
   t('a closed tunnel asks again and accepts just the new port', async () => {

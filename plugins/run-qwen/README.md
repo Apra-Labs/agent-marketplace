@@ -26,8 +26,9 @@ If the tunnel closes, `claude-qwen` asks for the new address or port. `claude-qw
 ## Your key
 
 - Claude never sees it: you type it into `claude-qwen` in your own terminal, and it is hidden. Don't paste it in chat.
-- It is stored in `~/.qwen-key`, outside the plugin.
-- It is sent only to the server you set up. `claude-qwen` asks before it uses a different one.
+- It is stored in `~/.qwen-key`, outside the plugin, and copied to `~/.claude-qwen/settings.json` when you start `claude-qwen`.
+- It is sent only to the server you set up. `claude-qwen` asks before it uses a different one, and settings in a project folder can't change the server, the key or the cloud provider.
+- `claude-qwen` doesn't start without a key. It uses Claude Code's `--settings` option for this, so you can't pass your own.
 - Only `https://` addresses are accepted, except on your own machine (`http://localhost`), for example at the end of an SSH tunnel.
 
 ## For the person who runs the server
