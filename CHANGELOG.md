@@ -2,6 +2,7 @@
 
 One line per plugin release, newest first.
 
+- local-models 0.1.0 - first release, the successor of run-qwen: a `claude-local` command for several models, each with its own server, key and settings (`--use NAME`, `--list`, `--default NAME`), also for servers with a fixed address (`url=`). The first setup copies your claude-qwen settings and key; claude-qwen keeps working. It remembers which server accepted a key and asks before sending it to another, also after a new setup line.
 - run-qwen 0.2.0 - `claude-qwen` can start your RPort tunnel itself, through apra-fleet and without AI (new settings `tunnel=`, `rport_user=`, `secret=`; the token is a secret named `RPORT_API_TOKEN`). After a break, quit and run `claude-qwen --continue`. Without these settings it asks for the address as before. Run `/run-qwen:setup` again after updating.
 - run-qwen 0.1.2 - when a tunnel has its own username and password, `claude-qwen` says so and asks for another tunnel, instead of saying the key was not accepted.
 - run-qwen 0.1.1 - `claude-qwen` never starts without a key, and settings in a project folder can no longer change the server, key or cloud provider it uses. It passes its own `--settings` file to Claude Code, so you can't add another. Run `/run-qwen:setup` again after updating.
