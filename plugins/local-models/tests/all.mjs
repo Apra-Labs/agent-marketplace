@@ -70,8 +70,10 @@ function run(shell, args, { input = '', env: extra = {}, onPath = true } = {}) {
     let out = '';
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.on('data', (d) => { out += d; });
-    p.on('error', fail);
-    p.on('close', (code) => ok({ code, out }));
+    p.on('error', (e) => { clearTimeout(limit); fail(e); });
+    // A command that hangs must fail its own test and show how far it came, not stall the whole run.
+    const limit = setTimeout(() => { p.kill('SIGKILL'); for (const s of p.stdio) s.destroy(); fail(new Error(`no end after 60 s: ${args.join(' ')}\n${out}`)); }, 60000);
+    p.on('close', (code) => { clearTimeout(limit); ok({ code, out }); });
     p.stdin.on('error', () => {});
     p.stdin.end(input);
   });
