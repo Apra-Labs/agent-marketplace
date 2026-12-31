@@ -100,6 +100,21 @@
       ]
     },
     {
+      "name": "local-models",
+      "source": "./plugins/local-models",
+      "description": "Runs Claude Code on a model server of your own (Qwen or any other model with an Anthropic-compatible API), through an encrypted tunnel if needed. Set up several models and pick one. Your regular Claude sets it up (/local-models:setup), then you run claude-local in any terminal. Claude never sees the key. Windows, macOS, Linux.",
+      "version": "0.1.0",
+      "category": "productivity",
+      "keywords": [
+        "self-hosted",
+        "local-models",
+        "qwen",
+        "tunnel",
+        "cli",
+        "windows"
+      ]
+    },
+    {
       "name": "run-qwen",
       "source": "./plugins/run-qwen",
       "description": "Runs Claude Code on your team's own Qwen (or other self-hosted) model server through an encrypted tunnel. Your regular Claude sets it up (/run-qwen:setup), then you run claude-qwen in any terminal. Claude never sees the key. Windows, macOS, Linux.",
